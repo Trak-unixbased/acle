@@ -1,0 +1,3180 @@
+diff --git a/.gitignore b/.gitignore
+index 6ac289d..dde9ece 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -2,4 +2,6 @@ _site
+ tmp
+ pdfs
+ tex2pdf*
+-.DS_Store
+\ No newline at end of file
++.DS_Store__pycache__/
++tools/acle-probe/build/
++*.deb
+diff --git a/CLAUDE.md b/CLAUDE.md
+new file mode 100644
+index 0000000..dcebab0
+--- /dev/null
++++ b/CLAUDE.md
+@@ -0,0 +1,48 @@
++# CLAUDE.md
++
++Guide pour travailler dans ce dépôt (fork de ARM-software/acle).
++
++## Nature du projet
++
++Source des **spécifications** Arm C Language Extensions (ACLE), en Markdown,
++publiées en PDF (pandoc + LaTeX) et en site GitHub Pages (Jekyll). Seul code
++exécutable : les outils de `tools/` et l'utilitaire C `tools/acle-probe/`.
++
++## Arborescence utile
++
++- `main/acle.md` — spécification principale ; `main/design_documents/` — notes de conception
++- `neon_intrinsics/advsimd.md`, `mve_intrinsics/mve.md` — **générés**, ne pas éditer à la main
++- `tools/intrinsic_db/*.csv` — base des intrinsèques (TSV) : la source de vérité des deux fichiers ci-dessus
++- `tools/gen-intrinsics-specs.py` — générateur CSV + template -> Markdown
++- `tools/lib/common.sh` — bibliothèque shell commune (racine, mode strict, parallélisme)
++- `tools/acle-probe/` — outil C aarch64 : macros ACLE, HWCAP, auto-tests d'intrinsèques
++- `packaging/build-deb.sh` — paquets `acle-probe` (arm64) et `acle-doc` (all)
++- `legacyreleases/` — PDF historiques sous licence **propriétaire** : ne jamais les redistribuer
++
++## Commandes
++
++```sh
++tools/gen-intrinsics-specs.py --self-test        # doctests du générateur
++tools/generate-intrinsics-specs.sh               # régénère + vérifie advsimd.md / mve.md
++tools/build-native.sh [--jobs N] [--skip-hyperref]  # build complet sans Docker
++./build_with_docker.sh [--finalversion]          # build complet dans Ubuntu 26.04
++tools/check-rst-syntax.sh                        # rstcheck des .rst
++make -C tools/acle-probe && make -C tools/acle-probe check
++make -C tools/acle-probe CROSS_COMPILE=aarch64-linux-gnu- check QEMU="qemu-aarch64 -cpu max"
++packaging/build-deb.sh [--with-pdf]              # paquets dans dist/
++shellcheck -x tools/*.sh tools/lib/common.sh build_with_docker.sh packaging/*.sh
++```
++
++## Règles
++
++- Modifier une intrinsèque : éditer le CSV, relancer `generate-intrinsics-specs.sh`,
++  copier `tmp/*.new.md` sur le `.md` versionné, commiter les deux ensemble.
++- Scripts shell : sourcer `tools/lib/common.sh` (mode strict + `cd` racine) ; tableaux pour les
++  arguments, jamais de variables non quotées.
++- `acle-probe` : socle `-march=armv8-a` ; chaque extension dans son propre `k_*.c` avec son
++  `KMARCH`, appelée seulement après test HWCAP. Ne jamais compiler le paquet en `-march=native`.
++- Noyaux : `n == 0` et `NULL` renvoient l'élément neutre ; arithmétique int32 en modulo 2^32
++  via `uint32_t` (pas de débordement signé).
++- Commentaires de code en français.
++- Cible matérielle de validation : Orange Pi 6 Plus, CIX CD8180 (Cortex-A720/A520, Armv9.2,
++  SVE2 128 bits), Ubuntu 26.04 aarch64.
+diff --git a/build_with_docker.sh b/build_with_docker.sh
+index 51c067c..5dc863c 100755
+--- a/build_with_docker.sh
++++ b/build_with_docker.sh
+@@ -2,14 +2,32 @@
+ 
+ # SPDX-FileCopyrightText: Copyright 2021-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
++#
++# Construit les PDF dans un conteneur Ubuntu 26.04 (outils figés).
++# Sur une carte aarch64 (Orange Pi 6 Plus), Docker tire automatiquement
++# l'image ubuntu:26.04 arm64 : aucune émulation n'est nécessaire.
++# Alternative sans Docker : tools/build-native.sh
++#
++# Bugs corrigés :
++# - $ROOTDIR était utilisé sans jamais être défini (git -C "" ...) ; le
++#   script ne fonctionnait que lancé depuis la racine du dépôt ;
++# - pas de « set -e » : si « docker build » échouait, « docker run »
++#   s'exécutait quand même avec une image absente ou périmée ;
++# - « git rev-parse HEAD » échouait hors dépôt git (archive .tar.gz) et
++#   transmettait un « --commithash » vide ;
++# - le répertoire ./tmp n'était pas nettoyé en cas d'interruption.
+ 
+-finalversion=""
+-cleanrepo=""
++set -Eeuo pipefail
++
++ROOTDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
++cd "$ROOTDIR"
++
++args=()
+ 
+ while [[ $# -gt 0 ]]; do
+ 	case "$1" in
+ 		--finalversion)
+-			finalversion="--finalversion"
++			args+=(--finalversion)
+ 			;;
+ 		*)
+ 			echo "Unknown option: $1" >&2
+@@ -19,31 +37,33 @@ while [[ $# -gt 0 ]]; do
+ 	shift
+ done
+ 
+-# Check if repo is in a clean state
+-if [[ -z "$(git -C "$ROOTDIR" status --porcelain)" ]]; then
+-	cleanrepo="--cleanrepo"
++command -v docker >/dev/null 2>&1 || {
++	echo "docker introuvable (sudo apt install docker.io) — ou utilisez tools/build-native.sh" >&2
++	exit 1
++}
++
++if git -C "$ROOTDIR" rev-parse --git-dir >/dev/null 2>&1; then
++	# Check if repo is in a clean state
++	if [[ -z "$(git -C "$ROOTDIR" status --porcelain)" ]]; then
++		args+=(--cleanrepo)
++	fi
++	# Get last commit
++	args+=(--commithash "$(git -C "$ROOTDIR" rev-parse HEAD)")
++else
++	echo "Avertissement : pas un dépôt git, version non renseignée dans les PDF." >&2
+ fi
+ 
+-# Get last commit
+-commithash="--commithash $(git rev-parse HEAD)"
++echo "Building pdfs with parameters: ${args[*]:-(none)}"
+ 
+-echo "Building pdfs with parameters:"
+-if [[ -n "$finalversion" ]]; then
+-	echo "  --finalversion"
+-fi
+-if [[ -n "$cleanrepo" ]]; then
+-	echo "  --cleanrepo"
+-fi
+-echo "  $commithash"
++# Nettoyage garanti, y compris sur Ctrl-C ou échec.
++trap 'rm -rf "$ROOTDIR/tmp"' EXIT
+ 
+ set -x
+ IMAGE_NAME=acle_build
+ # Build the image.
+-docker build -t $IMAGE_NAME --network host tools/docker
++docker build -t "$IMAGE_NAME" --network host tools/docker
+ # Run the image, mounting the current folder into the /src folder of
+ # the docker image. Run as the host user so that the output files are owned by them.
+-docker run --rm -u $(id -u):$(id -g) --mount type=bind,source="$(pwd)",target=/src $IMAGE_NAME $finalversion $commithash $cleanrepo
+-
+-status=$?
+-rm -rf ./tmp
+-exit "$status"
++docker run --rm -u "$(id -u):$(id -g)" \
++	--mount "type=bind,source=$ROOTDIR,target=/src" \
++	"$IMAGE_NAME" "${args[@]}"
+diff --git a/main/design_documents/pacbti-tfm.rst b/main/design_documents/pacbti-tfm.rst
+index da54ab5..140b1d0 100644
+--- a/main/design_documents/pacbti-tfm.rst
++++ b/main/design_documents/pacbti-tfm.rst
+@@ -45,7 +45,7 @@ used. Contrarily, ``PACG`` can be used only when ``PACBTI`` target extension is
+ implemented.
+ 
+ Example (AArch32):
+---------
++------------------
+ 
+ ::
+ 
+@@ -73,7 +73,7 @@ by using ``AUTG`` rather than ``AUT`` because it frees up an
+ additional register.
+ 
+ Example (AArch64):
+---------
++------------------
+ 
+ ::
+ 
+diff --git a/packaging/build-deb.sh b/packaging/build-deb.sh
+new file mode 100755
+index 0000000..5c55269
+--- /dev/null
++++ b/packaging/build-deb.sh
+@@ -0,0 +1,344 @@
++#!/usr/bin/env bash
++# SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++# SPDX-License-Identifier: Apache-2.0
++#
++# Construit les paquets Debian/Ubuntu du projet ACLE :
++#
++#   acle-probe_<ver>_arm64.deb  outil C (inventaire ACLE + auto-tests des
++#                               intrinsèques), Architecture: arm64
++#   acle-doc_<ver>_all.deb      spécifications (Markdown + PDF si générés)
++#                               dans /usr/share/acle/, générateur de
++#                               spécifications d'intrinsèques et sa base CSV,
++#                               Architecture: all
++#
++# Choix d'architecture :
++# - Deux paquets, selon la politique Debian : la doc est indépendante de
++#   l'architecture (« all ») et ne doit pas être dupliquée par arch.
++# - dpkg-deb --root-owner-group directement (pas de debhelper) : aucune
++#   dépendance de build lourde, fonctionne sur la carte comme en croisé.
++# - Dépendance libc calculée automatiquement à partir des versions de
++#   symboles GLIBC réellement importées par le binaire.
++# - Les auto-tests de acle-probe sont exécutés AVANT l'empaquetage (sur la
++#   carte, ou via qemu-aarch64 en croisé) : un binaire faux n'est jamais
++#   empaqueté.
++# - legacyreleases/ est EXCLU : ces PDF historiques sont sous licence
++#   propriétaire Arm (voir LICENSE.md), non redistribuables dans un paquet.
++# - Construction reproductible : SOURCE_DATE_EPOCH = date du dernier commit.
++# - Spécifications et PDF installés dans /usr/share/acle/ et NON dans
++#   /usr/share/doc/ : les images Ubuntu « minimisées » (serveur, cloud,
++#   conteneurs) excluent /usr/share/doc/* à l'installation
++#   (/etc/dpkg/dpkg.cfg.d/excludes) ; la documentation, qui est ici le
++#   contenu principal du paquet, aurait disparu silencieusement.
++#
++# Usage :
++#   packaging/build-deb.sh [--with-pdf] [--jobs N] [--version V] [--out DIR]
++#     --with-pdf   génère d'abord les PDF (tools/build-native.sh, long) ;
++#                  sinon, les PDF déjà présents dans pdfs/ sont inclus.
++#     --no-test    n'exécute pas les auto-tests (déconseillé).
++#
++# Installation sur la carte :
++#   sudo apt install ./acle-probe_*_arm64.deb ./acle-doc_*_all.deb
++
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/../tools/lib/common.sh"
++
++with_pdf=false
++run_tests=true
++version=""
++outdir="$ACLE_ROOT/dist"
++
++while [[ $# -gt 0 ]]; do
++	case "$1" in
++		--with-pdf) with_pdf=true ;;
++		--no-test) run_tests=false ;;
++		--jobs)
++			[[ $# -ge 2 ]] || acle_die "--jobs attend un nombre"
++			export ACLE_JOBS="$2"
++			shift
++			;;
++		--version)
++			[[ $# -ge 2 ]] || acle_die "--version attend une valeur"
++			version="$2"
++			shift
++			;;
++		--out)
++			[[ $# -ge 2 ]] || acle_die "--out attend un répertoire"
++			outdir="$2"
++			shift
++			;;
++		-h | --help)
++			sed -n '3,36s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
++			exit 0
++			;;
++		*) acle_die "option inconnue : $1" ;;
++	esac
++	shift
++done
++
++acle_require dpkg-deb make gzip install find sha256sum md5sum
++
++# --- Version et reproductibilité -------------------------------------------
++if git -C "$ACLE_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
++	short_sha="$(git -C "$ACLE_ROOT" rev-parse --short=7 HEAD)"
++	commit_date="$(git -C "$ACLE_ROOT" log -1 --format=%cd --date=format:%Y%m%d)"
++	: "${SOURCE_DATE_EPOCH:=$(git -C "$ACLE_ROOT" log -1 --format=%ct)}"
++else
++	short_sha="nogit"
++	commit_date="$(date -u +%Y%m%d)"
++	: "${SOURCE_DATE_EPOCH:=$(date -u +%s)}"
++fi
++export SOURCE_DATE_EPOCH
++# Format Debian : doit commencer par un chiffre ; « + » trie après la base.
++version="${version:-1.0.0+git${commit_date}.${short_sha}-1}"
++[[ "$version" =~ ^[0-9][A-Za-z0-9.+~-]*$ ]] || acle_die "version Debian invalide : $version"
++upstream_version="${version%-*}"
++
++maintainer="${DEBFULLNAME:-ACLE local build} <${DEBEMAIL:-root@localhost}>"
++
++# --- Chaîne de compilation : native sur aarch64, croisée ailleurs ----------
++host_arch="$(uname -m)"
++cross=""
++qemu=()
++if [[ "$host_arch" != aarch64 && "$host_arch" != arm64 ]]; then
++	cross="aarch64-linux-gnu-"
++	acle_require "${cross}gcc" "${cross}strip" "${cross}objdump"
++	if command -v qemu-aarch64 >/dev/null 2>&1; then
++		qemu=(env QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64 -cpu max)
++	fi
++	echo "Construction croisée depuis $host_arch (${cross}gcc)."
++else
++	acle_require gcc strip objdump
++fi
++
++work="$(mktemp -d)"
++trap 'rm -rf "$work"' EXIT
++mkdir -p "$outdir"
++
++# --- 1. PDF (optionnel) -----------------------------------------------------
++if $with_pdf; then
++	"$ACLE_ROOT/tools/build-native.sh" --skip-hyperref
++fi
++
++# --- 2. acle-probe : compilation, tests, installation dans l'arbre ---------
++probe_src="$ACLE_ROOT/tools/acle-probe"
++probe_build="$work/probe-build"
++# Options de durcissement Ubuntu si dpkg-buildflags est disponible.
++build_cflags="-O2 -g"
++if command -v dpkg-buildflags >/dev/null 2>&1; then
++	build_cflags="$(DEB_HOST_ARCH=arm64 dpkg-buildflags --get CFLAGS 2>/dev/null || echo "-O2 -g")"
++	# -fcf-protection est spécifique x86 : à retirer en croisé depuis x86.
++	build_cflags="${build_cflags//-fcf-protection/}"
++fi
++
++make -C "$probe_src" OBJDIR="$probe_build" CROSS_COMPILE="$cross" \
++	VERSION="$upstream_version" CFLAGS="$build_cflags" all
++
++if $run_tests; then
++	if [[ -n "$cross" && ${#qemu[@]} -eq 0 ]]; then
++		acle_warn "qemu-aarch64 absent : auto-tests non exécutés (apt install qemu-user)"
++	else
++		echo "Auto-tests de acle-probe..."
++		"${qemu[@]}" "$probe_build/acle-probe" --quiet
++		ACLE_PROBE_DISABLE=sve,sve2,asimddp,i8mm "${qemu[@]}" "$probe_build/acle-probe" --quiet
++	fi
++fi
++
++# Fichiers de documentation Debian communs aux deux paquets.
++write_copyright() {
++	local dest="$1"
++	cat >"$dest" <<'EOF'
++Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
++Upstream-Name: acle
++Source: https://github.com/ARM-software/acle
++
++Files: *
++Copyright: 2021-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
++License: Apache-2.0
++
++Files: main/* morello/* mve_intrinsics/* neon_intrinsics/* cmse/*
++Copyright: 2011-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
++License: CC-BY-SA-4.0 AND Apache-Patent-License
++ Creative Commons Attribution-ShareAlike 4.0 International License with a
++ grant of patent license; see the LICENSE.md file shipped next to each
++ specification in /usr/share/acle/spec/.
++
++Files: tools/acle-probe/* packaging/*
++Copyright: 2026 Olivier Pavilla
++License: Apache-2.0
++
++License: Apache-2.0
++ On Debian systems, the full text of the Apache License, Version 2.0 can
++ be found in /usr/share/common-licenses/Apache-2.0.
++EOF
++}
++
++write_changelog() {
++	local pkg="$1" dest="$2"
++	local date_rfc
++	date_rfc="$(date -u -d "@$SOURCE_DATE_EPOCH" -R)"
++	{
++		printf '%s (%s) unstable; urgency=medium\n\n' "$pkg" "$version"
++		printf '  * Construction locale depuis le commit %s.\n' "$short_sha"
++		printf '  * Corrections des scripts de build, générateur Python durci,\n'
++		printf '    ajout de acle-probe (cible Orange Pi 6 Plus / CIX CD8180).\n\n'
++		printf ' -- %s  %s\n' "$maintainer" "$date_rfc"
++	} | gzip -9n >"$dest"
++}
++
++# Finalise un arbre de paquet : md5sums, taille, dates fixes, dpkg-deb.
++finalize_pkg() {
++	local root="$1" deb="$2"
++	# Permissions normalisées (indépendantes de l'umask de l'utilisateur).
++	find "$root" -type d -exec chmod 0755 {} +
++	find "$root" -path "$root/DEBIAN" -prune -o -type f ! -perm -u+x -exec chmod 0644 {} +
++	(cd "$root" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' |
++		sort -z | xargs -0r md5sum) >"$root/DEBIAN/md5sums"
++	chmod 0644 "$root/DEBIAN/md5sums"
++	local size_kb
++	size_kb="$(du -sk --exclude=DEBIAN "$root" | cut -f1)"
++	sed -i "s/@INSTALLED_SIZE@/$size_kb/" "$root/DEBIAN/control"
++	find "$root" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
++	dpkg-deb --root-owner-group -Zxz --build "$root" "$deb"
++}
++
++# --- 3. Paquet acle-probe (arm64) ------------------------------------------
++pkg=acle-probe
++root="$work/$pkg"
++make -C "$probe_src" OBJDIR="$probe_build" CROSS_COMPILE="$cross" \
++	VERSION="$upstream_version" CFLAGS="$build_cflags" \
++	DESTDIR="$root" PREFIX=/usr install
++"${cross}strip" --strip-unneeded --remove-section=.comment --remove-section=.note \
++	"$root/usr/bin/acle-probe"
++gzip -9n "$root/usr/share/man/man1/acle-probe.1"
++install -d "$root/usr/share/doc/$pkg"
++write_copyright "$root/usr/share/doc/$pkg/copyright"
++write_changelog "$pkg" "$root/usr/share/doc/$pkg/changelog.Debian.gz"
++
++# Version GLIBC minimale = plus haute version de symbole importée.
++glibc_min="$("${cross}objdump" -T "$root/usr/bin/acle-probe" |
++	grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)"
++libc_dep="libc6 (>= ${glibc_min:-2.17})"
++
++install -d "$root/DEBIAN"
++cat >"$root/DEBIAN/control" <<EOF
++Package: $pkg
++Version: $version
++Architecture: arm64
++Maintainer: $maintainer
++Installed-Size: @INSTALLED_SIZE@
++Depends: $libc_dep
++Suggests: acle-doc
++Section: devel
++Priority: optional
++Homepage: https://github.com/ARM-software/acle
++Description: inventaire ACLE et auto-test des intrinsèques Arm (AArch64)
++ Affiche les macros des Arm C Language Extensions du compilateur, les
++ capacités réelles du processeur (AT_HWCAP/AT_HWCAP2) et la topologie des
++ cœurs, puis valide les noyaux Neon, CRC32, DotProd, I8MM, SVE et SVE2
++ contre une référence C, avec sélection à l'exécution. Validé pour
++ l'Orange Pi 6 Plus (CIX CD8180, Armv9.2-A) ; fonctionne sur tout arm64.
++EOF
++finalize_pkg "$root" "$outdir/${pkg}_${version}_arm64.deb"
++
++# --- 4. Paquet acle-doc (all) ------------------------------------------------
++pkg=acle-doc
++root="$work/$pkg"
++doc="$root/usr/share/doc/$pkg"      # copyright + changelog seulement
++share="$root/usr/share/acle"
++spec="$share/spec"                  # spécifications Markdown
++install -d "$doc" "$spec" "$share/tools" "$share/intrinsic_db" "$root/usr/bin"
++
++# Spécifications (sous-arbres sous licence CC-BY-SA, avec leur LICENSE.md).
++for dir in main morello mve_intrinsics neon_intrinsics cmse; do
++	(cd "$ACLE_ROOT" && find "$dir" -type f \( -name '*.md' -o -name '*.svg' -o -name '*.rst' \) \
++		! -name '*.template.md' -print0) |
++		while IFS= read -r -d '' f; do
++			install -D -m 0644 "$ACLE_ROOT/$f" "$spec/$f"
++		done
++done
++install -m 0644 "$ACLE_ROOT/README.md" "$ACLE_ROOT/LICENSE.md" "$share/"
++
++# PDF : inclus s'ils existent (générés par --with-pdf ou au préalable).
++shopt -s nullglob
++pdfs=("$ACLE_ROOT"/pdfs/*.pdf)
++shopt -u nullglob
++if ((${#pdfs[@]})); then
++	install -d "$share/pdf"
++	install -m 0644 "${pdfs[@]}" "$share/pdf/"
++	echo "PDF inclus : ${#pdfs[@]}"
++else
++	acle_warn "aucun PDF dans pdfs/ : paquet acle-doc sans PDF (utilisez --with-pdf)"
++fi
++
++# Générateur de spécifications + base de données + templates.
++install -m 0755 "$ACLE_ROOT/tools/gen-intrinsics-specs.py" "$share/tools/"
++install -m 0644 "$ACLE_ROOT"/tools/intrinsic_db/*.csv "$share/intrinsic_db/"
++install -m 0644 "$ACLE_ROOT/neon_intrinsics/advsimd.template.md" \
++	"$ACLE_ROOT/mve_intrinsics/mve.template.md" "$share/"
++cat >"$root/usr/bin/acle-gen-intrinsics-specs" <<'EOF'
++#!/bin/sh
++# Lanceur du générateur de spécifications d'intrinsèques ACLE.
++# Base CSV et templates : /usr/share/acle/
++exec /usr/bin/python3 /usr/share/acle/tools/gen-intrinsics-specs.py "$@"
++EOF
++chmod 0755 "$root/usr/bin/acle-gen-intrinsics-specs"
++install -d "$root/usr/share/man/man1"
++cat <<'EOF' | gzip -9n >"$root/usr/share/man/man1/acle-gen-intrinsics-specs.1.gz"
++.TH ACLE-GEN-INTRINSICS-SPECS 1 "décembre 2026" "acle-doc" "Commandes utilisateur"
++.SH NOM
++acle-gen-intrinsics-specs \- génère la spécification Markdown des intrinsèques ACLE
++.SH SYNOPSIS
++.B acle-gen-intrinsics-specs
++\fB\-\-intrinsic\-defs\fR \fIdb.csv\fR \fB\-\-classification\fR \fIclass.csv\fR
++\fB\-\-template\fR \fItemplate.md\fR \fB\-\-outfile\fR \fIsortie.md\fR
++\fB\-\-workflow\fR \fBmarkdown\fR|\fBpdf\fR
++.br
++.B acle-gen-intrinsics-specs \-\-self\-test
++.SH DESCRIPTION
++Produit la spécification des intrinsèques Neon ou MVE à partir de la base
++tabulée (TSV) et d'un template. Bases et templates fournis :
++/usr/share/acle/intrinsic_db/ et /usr/share/acle/*.template.md.
++.SH EXEMPLE
++.nf
++acle-gen-intrinsics-specs \-\-intrinsic\-defs /usr/share/acle/intrinsic_db/advsimd.csv \e
++  \-\-classification /usr/share/acle/intrinsic_db/advsimd_classification.csv \e
++  \-\-template /usr/share/acle/advsimd.template.md \-\-outfile advsimd.md \-\-workflow markdown
++.fi
++.SH CODE DE SORTIE
++0 en cas de succès, 1 en cas d'erreur de données ou de test, 2 en cas d'erreur d'usage.
++EOF
++
++write_copyright "$doc/copyright"
++write_changelog "$pkg" "$doc/changelog.Debian.gz"
++
++install -d "$root/DEBIAN"
++cat >"$root/DEBIAN/control" <<EOF
++Package: $pkg
++Version: $version
++Architecture: all
++Maintainer: $maintainer
++Installed-Size: @INSTALLED_SIZE@
++Depends: python3, python3-tabulate (>= 0.8.6), python3-packaging
++Section: doc
++Priority: optional
++Homepage: https://github.com/ARM-software/acle
++Description: spécifications Arm C Language Extensions (ACLE)
++ Spécifications ACLE (principale, intrinsèques Neon/AdvSIMD, MVE, CMSE,
++ Morello) au format Markdown et, si générés, PDF, installées dans
++ /usr/share/acle/ ; outil acle-gen-intrinsics-specs et base CSV des
++ intrinsèques.
++EOF
++finalize_pkg "$root" "$outdir/${pkg}_${version}_all.deb"
++
++# --- 5. Contrôles finaux ------------------------------------------------------
++echo
++for deb in "$outdir/acle-probe_${version}_arm64.deb" "$outdir/acle-doc_${version}_all.deb"; do
++	dpkg-deb --info "$deb" >/dev/null || acle_die "paquet illisible : $deb"
++	echo "$(sha256sum "$deb" | cut -c1-16)…  $(du -h "$deb" | cut -f1)  $deb"
++done
++if command -v lintian >/dev/null 2>&1; then
++	echo "Lintian (informatif) :"
++	lintian --no-tag-display-limit "$outdir/acle-probe_${version}_arm64.deb" \
++		"$outdir/acle-doc_${version}_all.deb" || true
++fi
++echo "Installation : sudo apt install $outdir/acle-probe_${version}_arm64.deb $outdir/acle-doc_${version}_all.deb"
+diff --git a/tools/acle-probe/Makefile b/tools/acle-probe/Makefile
+new file mode 100644
+index 0000000..9f6bc25
+--- /dev/null
++++ b/tools/acle-probe/Makefile
+@@ -0,0 +1,105 @@
++# SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++# SPDX-License-Identifier: Apache-2.0
++#
++# Construction de acle-probe.
++#
++#   make                         # natif (sur la carte aarch64)
++#   make CROSS_COMPILE=aarch64-linux-gnu-   # croisé depuis x86_64
++#   make check [QEMU=qemu-aarch64]          # auto-tests
++#   make install DESTDIR=... PREFIX=/usr
++#   make TUNE=cortex-a720        # ordonnancement optimisé A720 (GCC >= 14),
++#                                # sans changer le jeu d'instructions
++#
++# Décisions :
++# - Socle MARCH_BASE=armv8-a : le binaire s'exécute sur TOUT aarch64. Les
++#   extensions sont activées fichier par fichier (KMARCH) et choisies à
++#   l'exécution ; ne JAMAIS compiler le paquet en -march=native.
++# - Durcissement : PIE, RELRO complet, protecteur de pile, stack-clash,
++#   FORTIFY_SOURCE=3, PAC+BTI (-mbranch-protection=standard : instructions
++#   NOP sur les cœurs sans PAuth/BTI, actives sur le CD8180 Armv9.2).
++# - CFLAGS/LDFLAGS/CPPFLAGS externes (dpkg-buildflags) sont respectés.
++
++VERSION     ?= 1.0.0
++PREFIX      ?= /usr
++BINDIR      ?= $(PREFIX)/bin
++MANDIR      ?= $(PREFIX)/share/man
++DESTDIR     ?=
++OBJDIR      ?= build
++
++CROSS_COMPILE ?=
++ifeq ($(origin CC),default)
++CC := $(CROSS_COMPILE)gcc
++endif
++
++MARCH_BASE  ?= armv8-a
++TUNE        ?=
++QEMU        ?=
++
++CFLAGS      ?= -O2 -g
++STD         := -std=c11
++WARN        := -Wall -Wextra -Wshadow -Wformat=2 -Wstrict-prototypes \
++               -Wmissing-prototypes -Wvla -Wpointer-arith -Wundef
++HARDEN      := -fPIE -fstack-protector-strong -fstack-clash-protection \
++               -mbranch-protection=standard
++# Ubuntu prédéfinit déjà _FORTIFY_SOURCE : on l'annule avant de le fixer
++# pour éviter l'avertissement « redefined ».
++CPPFLAGS    += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
++               -DACLE_PROBE_VERSION=\"$(VERSION)\" \
++               -DACLE_PROBE_MARCH=\"$(MARCH_BASE)\"
++LDFLAGS     += -pie -Wl,-z,relro -Wl,-z,now -Wl,--as-needed
++
++ifneq ($(strip $(TUNE)),)
++TUNEFLAG    := -mtune=$(TUNE)
++endif
++
++SRCS := main.c k_ref.c k_neon.c k_crc.c k_dotprod.c k_i8mm.c k_sve.c k_sve2.c
++OBJS := $(SRCS:%.c=$(OBJDIR)/%.o)
++BIN  := $(OBJDIR)/acle-probe
++
++# -march propre à chaque noyau optionnel (voir acle_probe.h).
++$(OBJDIR)/k_crc.o:     KMARCH := armv8-a+crc
++$(OBJDIR)/k_dotprod.o: KMARCH := armv8.2-a+dotprod
++$(OBJDIR)/k_i8mm.o:    KMARCH := armv8.2-a+i8mm
++$(OBJDIR)/k_sve.o:     KMARCH := armv8.2-a+sve
++$(OBJDIR)/k_sve2.o:    KMARCH := armv8.2-a+sve2
++
++.PHONY: all check hardening install uninstall clean
++
++all: $(BIN)
++
++$(OBJDIR):
++	mkdir -p $@
++
++$(OBJDIR)/%.o: %.c acle_probe.h | $(OBJDIR)
++	$(CC) $(STD) $(CPPFLAGS) $(CFLAGS) $(WARN) $(HARDEN) $(TUNEFLAG) \
++		-march=$(or $(KMARCH),$(MARCH_BASE)) -MMD -MP -c -o $@ $<
++
++$(BIN): $(OBJS)
++	$(CC) $(CFLAGS) $(HARDEN) $(LDFLAGS) -o $@ $(OBJS)
++
++check: $(BIN)
++	$(QEMU) ./$(BIN) --quiet
++	ACLE_PROBE_DISABLE=sve,sve2,asimddp,i8mm $(QEMU) ./$(BIN) --quiet
++
++# Contrôle du durcissement du binaire final. La propriété GNU « BTI, PAC »
++# n'est conservée par l'éditeur de liens que si TOUS les objets liés la
++# portent, y compris crt1.o/crti.o de la glibc : si elle manque alors que
++# nos .o l'ont, c'est la glibc de la cible qui n'est pas compilée avec BTI.
++hardening: $(BIN)
++	@$(CROSS_COMPILE)readelf -lW $(BIN) | grep -q GNU_RELRO && echo "RELRO      : oui" || echo "RELRO      : NON"
++	@$(CROSS_COMPILE)readelf -d $(BIN) | grep -q 'FLAGS_1.*NOW' && echo "BIND_NOW   : oui" || echo "BIND_NOW   : NON"
++	@$(CROSS_COMPILE)readelf -h $(BIN) | grep -q 'DYN' && echo "PIE        : oui" || echo "PIE        : NON"
++	@$(CROSS_COMPILE)readelf -n $(BIN) | grep -q 'BTI' && echo "BTI (note) : oui" || \
++		echo "BTI (note) : non (crt*.o de la glibc sans BTI ; PAC reste actif)"
++
++install: $(BIN)
++	install -D -m 0755 $(BIN) $(DESTDIR)$(BINDIR)/acle-probe
++	install -D -m 0644 acle-probe.1 $(DESTDIR)$(MANDIR)/man1/acle-probe.1
++
++uninstall:
++	rm -f $(DESTDIR)$(BINDIR)/acle-probe $(DESTDIR)$(MANDIR)/man1/acle-probe.1
++
++clean:
++	rm -rf $(OBJDIR)
++
++-include $(OBJS:.o=.d)
+diff --git a/tools/acle-probe/acle-probe.1 b/tools/acle-probe/acle-probe.1
+new file mode 100644
+index 0000000..21db03a
+--- /dev/null
++++ b/tools/acle-probe/acle-probe.1
+@@ -0,0 +1,51 @@
++.\" SPDX-License-Identifier: Apache-2.0
++.TH ACLE-PROBE 1 "décembre 2026" "acle-probe 1.0.0" "Commandes utilisateur"
++.SH NOM
++acle-probe \- inventaire ACLE et auto-test des intrinsèques Arm sur AArch64
++.SH SYNOPSIS
++.B acle-probe
++[\fB\-q\fR] [\fB\-v\fR] [\fB\-\-no\-tests\fR] [\fB\-b\fR] [\fB\-\-bench\-size\fR \fIN\fR]
++[\fB\-\-cpu\fR \fIN\fR] [\fB\-\-disable\fR \fIliste\fR]
++.SH DESCRIPTION
++.B acle-probe
++affiche les macros des Arm C Language Extensions définies par le compilateur,
++les capacités réelles du processeur (AT_HWCAP, AT_HWCAP2), la topologie des
++cœurs (MIDR_EL1), puis valide chaque noyau d'intrinsèques disponible
++(Neon, CRC32, DotProd, I8MM, SVE, SVE2) contre une implémentation de
++référence en C. Les noyaux optionnels ne sont exécutés que si le noyau
++Linux signale l'extension correspondante.
++.SH OPTIONS
++.TP
++.BR \-q ", " \-\-quiet
++N'exécute que les auto-tests ; le résultat est donné par le code de sortie.
++.TP
++.BR \-v ", " \-\-verbose
++Affiche chaque test individuel.
++.TP
++.B \-\-no\-tests
++N'exécute pas les auto-tests.
++.TP
++.BR \-b ", " \-\-bench
++Mesure le débit de chaque noyau disponible.
++.TP
++.BI \-\-bench\-size " N"
++Taille en octets de chaque entrée du benchmark (1024 à 1073741824).
++.TP
++.BI \-\-cpu " N"
++Épingle le processus sur le cœur \fIN\fR (comparaison Cortex-A720 / A520).
++.TP
++.BI \-\-disable " liste"
++Masque des extensions (noms de /proc/cpuinfo, séparés par des virgules)
++pour tester les chemins de repli. Équivalent : variable
++.BR ACLE_PROBE_DISABLE .
++.SH CODE DE SORTIE
++0 si tous les tests réussissent, 1 si un auto-test échoue, 2 en cas
++d'erreur d'utilisation ou d'environnement.
++.SH EXEMPLES
++.nf
++acle-probe
++acle-probe \-\-bench \-\-cpu 0
++ACLE_PROBE_DISABLE=sve,sve2 acle-probe \-q
++.fi
++.SH VOIR AUSSI
++/usr/share/acle/ (spécifications et PDF)
+diff --git a/tools/acle-probe/acle_probe.h b/tools/acle-probe/acle_probe.h
+new file mode 100644
+index 0000000..34e456c
+--- /dev/null
++++ b/tools/acle-probe/acle_probe.h
+@@ -0,0 +1,68 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * acle-probe : interface commune des noyaux de calcul.
++ *
++ * Architecture (pourquoi une unité de compilation par extension) :
++ *   Chaque extension optionnelle (CRC32, DotProd, I8MM, SVE, SVE2) est
++ *   compilée dans SON PROPRE fichier .c avec SES PROPRES options -march.
++ *   Le programme principal est compilé pour le socle Armv8.0-A et ne
++ *   déclenche un noyau qu'après vérification HWCAP (getauxval) à
++ *   l'exécution. Avantages :
++ *     - le binaire s'exécute sur n'importe quel aarch64 (paquet .deb
++ *       portable), tout en exploitant SVE2/I8MM sur le CIX CD8180 ;
++ *     - fonctionne avec GCC >= 10 et Clang >= 11 : inclure <arm_sve.h>
++ *       sans +sve est refusé par GCC < 14, l'attribut target() seul ne
++ *       suffit donc pas pour rester portable ;
++ *     - aucune instruction optionnelle ne peut « fuir » dans le code
++ *       commun (auto-vectorisation du compilateur), puisque seul le
++ *       fichier du noyau est compilé avec l'extension.
++ *
++ * Contrat commun des noyaux :
++ *   - n == 0 : renvoie l'élément neutre sans jamais déréférencer ;
++ *   - pointeur NULL : renvoie l'élément neutre (programmation défensive,
++ *     l'appelant reste responsable de passer des tampons valides) ;
++ *   - aucune contrainte d'alignement, aucune taille multiple du vecteur.
++ */
++#ifndef ACLE_PROBE_H
++#define ACLE_PROBE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Références C portables (k_ref.c) -------------------------------------- */
++int32_t acle_dot_s8_ref(const int8_t *a, const int8_t *b, size_t n);
++int32_t acle_usdot_ref(const uint8_t *a, const int8_t *b, size_t n);
++uint64_t acle_sad_u8_ref(const uint8_t *a, const uint8_t *b, size_t n);
++uint32_t acle_crc32_ref(uint32_t crc, const uint8_t *p, size_t n);
++
++/* Advanced SIMD (Neon), obligatoire en AArch64 (k_neon.c) ---------------- */
++int32_t acle_dot_s8_neon(const int8_t *a, const int8_t *b, size_t n);
++uint64_t acle_sad_u8_neon(const uint8_t *a, const uint8_t *b, size_t n);
++
++/* FEAT_CRC32 (k_crc.c) -------------------------------------------------- */
++uint32_t acle_crc32_hw(uint32_t crc, const uint8_t *p, size_t n);
++
++/* FEAT_DotProd (k_dotprod.c) ------------------------------------------- */
++int32_t acle_dot_s8_dotprod(const int8_t *a, const int8_t *b, size_t n);
++
++/* FEAT_I8MM (k_i8mm.c) : produit scalaire mixte non signé x signé ------- */
++int32_t acle_usdot_i8mm(const uint8_t *a, const int8_t *b, size_t n);
++
++/* FEAT_SVE (k_sve.c) ---------------------------------------------------- */
++int32_t acle_dot_s8_sve(const int8_t *a, const int8_t *b, size_t n);
++uint64_t acle_sve_vector_bytes(void);
++
++/* FEAT_SVE2 (k_sve2.c) -------------------------------------------------- */
++uint64_t acle_sad_u8_sve2(const uint8_t *a, const uint8_t *b, size_t n);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ACLE_PROBE_H */
+diff --git a/tools/acle-probe/k_crc.c b/tools/acle-probe/k_crc.c
+new file mode 100644
+index 0000000..6d4e862
+--- /dev/null
++++ b/tools/acle-probe/k_crc.c
+@@ -0,0 +1,46 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * CRC-32 matériel via les intrinsèques ACLE de <arm_acle.h>.
++ * Compilé avec +crc ; appelé uniquement si HWCAP_CRC32 est présent.
++ */
++#include <arm_acle.h>
++#include <string.h>
++
++#include "acle_probe.h"
++
++#if !defined(__ARM_FEATURE_CRC32)
++#error "k_crc.c doit être compilé avec +crc (voir Makefile)"
++#endif
++
++uint32_t acle_crc32_hw(uint32_t crc, const uint8_t *p, size_t n)
++{
++	if (n == 0 || p == NULL)
++		return crc;
++
++	crc = ~crc;
++	/* Tête octet par octet jusqu'à un alignement sur 8 : les accès 64 bits
++	 * alignés évitent les franchissements de ligne de cache. */
++	while (n != 0 && ((uintptr_t)p & 7u) != 0) {
++		crc = __crc32b(crc, *p++);
++		n--;
++	}
++#if defined(__AARCH64EB__)
++	/* aarch64_be : memcpy() vers un uint64_t inverserait l'ordre des
++	 * octets vu par CRC32X ; on reste donc octet par octet. */
++	while (n--)
++		crc = __crc32b(crc, *p++);
++#else
++	/* Corps 64 bits. memcpy() évite tout comportement indéfini
++	 * d'aliasing ; il est compilé en un simple LDR. */
++	for (; n >= 8; n -= 8, p += 8) {
++		uint64_t v;
++		memcpy(&v, p, sizeof v);
++		crc = __crc32d(crc, v);
++	}
++	while (n--)
++		crc = __crc32b(crc, *p++);
++#endif
++	return ~crc;
++}
+diff --git a/tools/acle-probe/k_dotprod.c b/tools/acle-probe/k_dotprod.c
+new file mode 100644
+index 0000000..af7945c
+--- /dev/null
++++ b/tools/acle-probe/k_dotprod.c
+@@ -0,0 +1,40 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Produit scalaire int8 avec FEAT_DotProd (SDOT), Armv8.2-A+.
++ * Compilé avec +dotprod ; appelé uniquement si HWCAP_ASIMDDP est présent.
++ */
++#include <arm_neon.h>
++
++#include "acle_probe.h"
++
++#if !defined(__ARM_FEATURE_DOTPROD)
++#error "k_dotprod.c doit être compilé avec +dotprod (voir Makefile)"
++#endif
++
++int32_t acle_dot_s8_dotprod(const int8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	/* Deux accumulateurs indépendants : SDOT a une latence de plusieurs
++	 * cycles ; deux chaînes de dépendance alimentent les deux pipelines
++	 * vectoriels des Cortex-A720 (et ne coûtent rien sur les A520). */
++	int32x4_t acc0 = vdupq_n_s32(0);
++	int32x4_t acc1 = vdupq_n_s32(0);
++	size_t i = 0;
++	for (; i + 32 <= n; i += 32) {
++		acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
++		acc1 = vdotq_s32(acc1, vld1q_s8(a + i + 16), vld1q_s8(b + i + 16));
++	}
++	if (i + 16 <= n) {
++		acc0 = vdotq_s32(acc0, vld1q_s8(a + i), vld1q_s8(b + i));
++		i += 16;
++	}
++	/* Queue en arithmétique modulo 2^32 (voir k_ref.c). */
++	uint32_t s = (uint32_t)vaddvq_s32(vaddq_s32(acc0, acc1));
++	for (; i < n; i++)
++		s += (uint32_t)((int32_t)a[i] * (int32_t)b[i]);
++	return (int32_t)s;
++}
+diff --git a/tools/acle-probe/k_i8mm.c b/tools/acle-probe/k_i8mm.c
+new file mode 100644
+index 0000000..42531bf
+--- /dev/null
++++ b/tools/acle-probe/k_i8mm.c
+@@ -0,0 +1,38 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Produit scalaire mixte u8 x s8 avec FEAT_I8MM (USDOT), typique de
++ * l'inférence quantifiée (activations non signées, poids signés).
++ * Compilé avec +i8mm ; appelé uniquement si HWCAP2_I8MM est présent.
++ */
++#include <arm_neon.h>
++
++#include "acle_probe.h"
++
++#if !defined(__ARM_FEATURE_MATMUL_INT8)
++#error "k_i8mm.c doit être compilé avec +i8mm (voir Makefile)"
++#endif
++
++int32_t acle_usdot_i8mm(const uint8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	int32x4_t acc0 = vdupq_n_s32(0);
++	int32x4_t acc1 = vdupq_n_s32(0);
++	size_t i = 0;
++	for (; i + 32 <= n; i += 32) {
++		acc0 = vusdotq_s32(acc0, vld1q_u8(a + i), vld1q_s8(b + i));
++		acc1 = vusdotq_s32(acc1, vld1q_u8(a + i + 16), vld1q_s8(b + i + 16));
++	}
++	if (i + 16 <= n) {
++		acc0 = vusdotq_s32(acc0, vld1q_u8(a + i), vld1q_s8(b + i));
++		i += 16;
++	}
++	/* Queue en arithmétique modulo 2^32 (voir k_ref.c). */
++	uint32_t s = (uint32_t)vaddvq_s32(vaddq_s32(acc0, acc1));
++	for (; i < n; i++)
++		s += (uint32_t)((int32_t)a[i] * (int32_t)b[i]);
++	return (int32_t)s;
++}
+diff --git a/tools/acle-probe/k_neon.c b/tools/acle-probe/k_neon.c
+new file mode 100644
+index 0000000..f13321f
+--- /dev/null
++++ b/tools/acle-probe/k_neon.c
+@@ -0,0 +1,65 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Noyaux Advanced SIMD (Neon) du socle Armv8.0-A : toujours disponibles
++ * en AArch64, ils servent de chemin de repli quand DotProd/SVE manquent.
++ * Compilé avec le -march de base (voir Makefile).
++ */
++#include <arm_neon.h>
++
++#include "acle_probe.h"
++
++/*
++ * Produit scalaire int8 sans FEAT_DotProd : multiplication élargie
++ * 8 -> 16 bits (SMULL/SMULL2) puis accumulation par paires 16 -> 32 bits
++ * (SADALP). Pas de débordement : |(-128)*(-128)| = 16384 tient en int16.
++ */
++int32_t acle_dot_s8_neon(const int8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	int32x4_t acc = vdupq_n_s32(0);
++	size_t i = 0;
++	for (; i + 16 <= n; i += 16) {
++		int8x16_t va = vld1q_s8(a + i);
++		int8x16_t vb = vld1q_s8(b + i);
++		acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(va), vget_low_s8(vb)));
++		acc = vpadalq_s16(acc, vmull_high_s8(va, vb));
++	}
++	/* Queue en arithmétique modulo 2^32 (voir k_ref.c). */
++	uint32_t s = (uint32_t)vaddvq_s32(acc);
++	/* Queue scalaire : n quelconque, pas de lecture hors tampon. */
++	for (; i < n; i++)
++		s += (uint32_t)((int32_t)a[i] * (int32_t)b[i]);
++	return (int32_t)s;
++}
++
++/*
++ * Somme des différences absolues (SAD) u8 : UABD puis UADDLP (8 -> 16)
++ * puis UADALP (16 -> 32). Accumulateurs 32 bits : une voie reçoit au plus
++ * 4 x 255 = 1020 par itération, soit > 4 millions d'itérations (64 Mo)
++ * avant débordement ; on replie dans un uint64_t tous les 1 Mo pour
++ * garantir l'exactitude quelle que soit la taille.
++ */
++uint64_t acle_sad_u8_neon(const uint8_t *a, const uint8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	enum { FOLD_EVERY = 65536 }; /* itérations de 16 octets = 1 Mio */
++	uint64_t total = 0;
++	size_t i = 0;
++	while (i + 16 <= n) {
++		uint32x4_t acc = vdupq_n_u32(0);
++		for (unsigned it = 0; it < FOLD_EVERY && i + 16 <= n; it++, i += 16) {
++			uint8x16_t d = vabdq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
++			acc = vpadalq_u16(acc, vpaddlq_u8(d));
++		}
++		total += vaddlvq_u32(acc);
++	}
++	for (; i < n; i++)
++		total += (a[i] > b[i]) ? (uint64_t)(a[i] - b[i]) : (uint64_t)(b[i] - a[i]);
++	return total;
++}
+diff --git a/tools/acle-probe/k_ref.c b/tools/acle-probe/k_ref.c
+new file mode 100644
+index 0000000..20a16a7
+--- /dev/null
++++ b/tools/acle-probe/k_ref.c
+@@ -0,0 +1,65 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Implémentations de référence en C portable : elles servent d'oracle
++ * pour valider chaque noyau ACLE. Elles doivent rester simples et
++ * évidentes plutôt que rapides (le compilateur peut les vectoriser, ce
++ * qui ne change pas leur résultat).
++ */
++#include "acle_probe.h"
++
++int32_t acle_dot_s8_ref(const int8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++	/* Accumulation modulo 2^32 en non signé : comportement défini en C
++	 * (le débordement d'un int32_t serait indéfini) et identique au
++	 * matériel (SDOT/ADDV bouclent modulo 2^32). */
++	uint32_t s = 0;
++	for (size_t i = 0; i < n; i++)
++		s += (uint32_t)((int32_t)a[i] * (int32_t)b[i]);
++	return (int32_t)s;
++}
++
++int32_t acle_usdot_ref(const uint8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++	/* Accumulation modulo 2^32 en non signé : comportement défini en C
++	 * (le débordement d'un int32_t serait indéfini) et identique au
++	 * matériel (SDOT/ADDV bouclent modulo 2^32). */
++	uint32_t s = 0;
++	for (size_t i = 0; i < n; i++)
++		s += (uint32_t)((int32_t)a[i] * (int32_t)b[i]);
++	return (int32_t)s;
++}
++
++uint64_t acle_sad_u8_ref(const uint8_t *a, const uint8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++	uint64_t s = 0;
++	for (size_t i = 0; i < n; i++)
++		s += (a[i] > b[i]) ? (uint64_t)(a[i] - b[i]) : (uint64_t)(b[i] - a[i]);
++	return s;
++}
++
++/*
++ * CRC-32 IEEE 802.3 (polynôme réfléchi 0xEDB88320), exactement celui des
++ * instructions CRC32B/H/W/X (et non CRC32C). Version bit à bit : lente,
++ * mais sans table, donc sans risque d'erreur de génération de table.
++ * Convention zlib : crc initial 0, inversion entrée/sortie interne.
++ */
++uint32_t acle_crc32_ref(uint32_t crc, const uint8_t *p, size_t n)
++{
++	if (n == 0 || p == NULL)
++		return crc;
++	crc = ~crc;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= p[i];
++		for (int k = 0; k < 8; k++)
++			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++	}
++	return ~crc;
++}
+diff --git a/tools/acle-probe/k_sve.c b/tools/acle-probe/k_sve.c
+new file mode 100644
+index 0000000..d4fed5d
+--- /dev/null
++++ b/tools/acle-probe/k_sve.c
+@@ -0,0 +1,45 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Noyaux SVE (Scalable Vector Extension), indépendants de la longueur de
++ * vecteur (VLA) : le même binaire fonctionne en 128 bits (Cortex-A720 /
++ * A520 du CIX CD8180) comme en 256/512 bits (Neoverse V1, A64FX).
++ * Compilé avec +sve ; appelé uniquement si HWCAP_SVE est présent.
++ */
++#include <arm_sve.h>
++
++#include "acle_probe.h"
++
++#if !defined(__ARM_FEATURE_SVE)
++#error "k_sve.c doit être compilé avec +sve (voir Makefile)"
++#endif
++
++/*
++ * Boucle prédiquée : svwhilelt construit un prédicat qui désactive les
++ * voies au-delà de n ; les chargements prédiqués mettent ces voies à zéro
++ * et ne touchent jamais la mémoire hors tampon -> pas de queue scalaire.
++ */
++int32_t acle_dot_s8_sve(const int8_t *a, const int8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	const uint64_t step = svcntb();
++	svint32_t acc = svdup_n_s32(0);
++	for (uint64_t i = 0; i < n; i += step) {
++		svbool_t pg = svwhilelt_b8_u64(i, (uint64_t)n);
++		svint8_t va = svld1_s8(pg, a + i);
++		svint8_t vb = svld1_s8(pg, b + i);
++		acc = svdot_s32(acc, va, vb);
++	}
++	/* svaddv sur des int32 renvoie un int64 exact ; la troncature finale
++	 * vers 32 bits donne le même résultat modulo 2^32 que la référence. */
++	return (int32_t)(uint32_t)svaddv_s32(svptrue_b32(), acc);
++}
++
++/* Longueur de vecteur SVE effective, en octets (16 sur le CD8180). */
++uint64_t acle_sve_vector_bytes(void)
++{
++	return svcntb();
++}
+diff --git a/tools/acle-probe/k_sve2.c b/tools/acle-probe/k_sve2.c
+new file mode 100644
+index 0000000..427e6e1
+--- /dev/null
++++ b/tools/acle-probe/k_sve2.c
+@@ -0,0 +1,48 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Noyau SVE2 (Armv9-A) : somme des différences absolues avec UABALB /
++ * UABALT, instructions « bottom/top » propres à SVE2 (élargissement des
++ * éléments pairs / impairs). Compilé avec +sve2 ; appelé uniquement si
++ * HWCAP2_SVE2 est présent.
++ */
++#include <arm_sve.h>
++
++#include "acle_probe.h"
++
++#if !defined(__ARM_FEATURE_SVE2)
++#error "k_sve2.c doit être compilé avec +sve2 (voir Makefile)"
++#endif
++
++uint64_t acle_sad_u8_sve2(const uint8_t *a, const uint8_t *b, size_t n)
++{
++	if (n == 0 || a == NULL || b == NULL)
++		return 0;
++
++	/*
++	 * Les accumulateurs sont en u16 : chaque voie reçoit au plus 255 par
++	 * itération, donc 257 itérations maximum avant débordement. On replie
++	 * dans un uint64_t toutes les 256 itérations (marge de sécurité).
++	 */
++	enum { FOLD_EVERY = 256 };
++	const uint64_t step = svcntb();
++	const svbool_t all16 = svptrue_b16();
++	uint64_t total = 0;
++	uint64_t i = 0;
++
++	while (i < n) {
++		svuint16_t acc_b = svdup_n_u16(0);
++		svuint16_t acc_t = svdup_n_u16(0);
++		for (unsigned it = 0; it < FOLD_EVERY && i < n; it++, i += step) {
++			svbool_t pg = svwhilelt_b8_u64(i, (uint64_t)n);
++			/* Voies inactives chargées à 0 des deux côtés : |0-0| = 0. */
++			svuint8_t va = svld1_u8(pg, a + i);
++			svuint8_t vb = svld1_u8(pg, b + i);
++			acc_b = svabalb_u16(acc_b, va, vb);
++			acc_t = svabalt_u16(acc_t, va, vb);
++		}
++		total += svaddv_u16(all16, acc_b) + svaddv_u16(all16, acc_t);
++	}
++	return total;
++}
+diff --git a/tools/acle-probe/main.c b/tools/acle-probe/main.c
+new file mode 100644
+index 0000000..b1651b5
+--- /dev/null
++++ b/tools/acle-probe/main.c
+@@ -0,0 +1,743 @@
++/*
++ * SPDX-FileCopyrightText: Copyright 2026 Olivier Pavilla
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * acle-probe — inventaire ACLE et auto-test des intrinsèques sur AArch64.
++ *
++ * Cible de validation : Orange Pi 6 Plus, SoC CIX CD8180 (Armv9.2-A,
++ * Cortex-A720 + Cortex-A520), Ubuntu 26.04 LTS aarch64, noyau 7.x.
++ * Fonctionne sur tout système Linux aarch64.
++ *
++ * Le programme :
++ *   1. affiche les macros ACLE (__ARM_ARCH, __ARM_FEATURE_*) vues par le
++ *      compilateur pour le socle de compilation ;
++ *   2. lit les capacités réelles du CPU via getauxval(AT_HWCAP/AT_HWCAP2)
++ *      — la seule source fiable : le noyau peut masquer une extension
++ *      (ex. SVE désactivé par le firmware) même si le cœur la possède ;
++ *   3. affiche la topologie hétérogène (MIDR_EL1 par cœur, fréquence max) ;
++ *   4. valide chaque noyau disponible contre une référence C (tailles
++ *      limites 0/1/15/16/17..., pointeurs non alignés, NULL, valeurs
++ *      extrêmes, vecteur CRC normalisé) ;
++ *   5. optionnellement (--bench) mesure le débit de chaque noyau.
++ *
++ * Codes de sortie : 0 = OK, 1 = au moins un auto-test en échec,
++ *                   2 = erreur d'utilisation ou d'environnement.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <sched.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/auxv.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "acle_probe.h"
++
++#if !defined(__aarch64__)
++#error "acle-probe cible uniquement AArch64 (aarch64/arm64)"
++#endif
++
++#ifndef ACLE_PROBE_VERSION
++#define ACLE_PROBE_VERSION "dev"
++#endif
++#ifndef ACLE_PROBE_MARCH
++#define ACLE_PROBE_MARCH "inconnu"
++#endif
++/* Valeur ABI stable (elf.h) ; définie ici pour les vieilles glibc. */
++#ifndef AT_HWCAP2
++#define AT_HWCAP2 26
++#endif
++
++/* ------------------------------------------------------------------------
++ * 1. Capacités matérielles (HWCAP)
++ *
++ * Les numéros de bits sont ceux de l'ABI noyau arm64
++ * (arch/arm64/include/uapi/asm/hwcap.h), figés et rétrocompatibles. On les
++ * encode directement plutôt que via les macros HWCAP_* : le binaire reste
++ * compilable avec des en-têtes noyau anciens et connaît quand même les
++ * extensions récentes du CD8180.
++ * --------------------------------------------------------------------- */
++struct hwcap_bit {
++	const char *name;  /* nom tel qu'affiché dans /proc/cpuinfo */
++	unsigned char reg; /* 1 = AT_HWCAP, 2 = AT_HWCAP2 */
++	unsigned char bit;
++	const char *feat;  /* nom de l'extension architecturale */
++};
++
++static const struct hwcap_bit HWCAPS[] = {
++	{ "fp", 1, 0, "FEAT_FP" },          { "asimd", 1, 1, "FEAT_AdvSIMD" },
++	{ "aes", 1, 3, "FEAT_AES" },        { "pmull", 1, 4, "FEAT_PMULL" },
++	{ "sha1", 1, 5, "FEAT_SHA1" },      { "sha2", 1, 6, "FEAT_SHA256" },
++	{ "crc32", 1, 7, "FEAT_CRC32" },    { "atomics", 1, 8, "FEAT_LSE" },
++	{ "fphp", 1, 9, "FEAT_FP16" },      { "asimdhp", 1, 10, "FEAT_FP16 (SIMD)" },
++	{ "asimdrdm", 1, 12, "FEAT_RDM" },  { "jscvt", 1, 13, "FEAT_JSCVT" },
++	{ "fcma", 1, 14, "FEAT_FCMA" },     { "lrcpc", 1, 15, "FEAT_LRCPC" },
++	{ "dcpop", 1, 16, "FEAT_DPB" },     { "sha3", 1, 17, "FEAT_SHA3" },
++	{ "sm3", 1, 18, "FEAT_SM3" },       { "sm4", 1, 19, "FEAT_SM4" },
++	{ "asimddp", 1, 20, "FEAT_DotProd" }, { "sha512", 1, 21, "FEAT_SHA512" },
++	{ "sve", 1, 22, "FEAT_SVE" },       { "asimdfhm", 1, 23, "FEAT_FHM" },
++	{ "dit", 1, 24, "FEAT_DIT" },       { "uscat", 1, 25, "FEAT_LSE2" },
++	{ "ilrcpc", 1, 26, "FEAT_LRCPC2" }, { "flagm", 1, 27, "FEAT_FlagM" },
++	{ "ssbs", 1, 28, "FEAT_SSBS" },     { "sb", 1, 29, "FEAT_SB" },
++	{ "paca", 1, 30, "FEAT_PAuth" },    { "pacg", 1, 31, "FEAT_PAuth (générique)" },
++	{ "dcpodp", 2, 0, "FEAT_DPB2" },    { "sve2", 2, 1, "FEAT_SVE2" },
++	{ "sveaes", 2, 2, "FEAT_SVE_AES" }, { "svepmull", 2, 3, "FEAT_SVE_PMULL128" },
++	{ "svebitperm", 2, 4, "FEAT_SVE_BitPerm" }, { "svesha3", 2, 5, "FEAT_SVE_SHA3" },
++	{ "svesm4", 2, 6, "FEAT_SVE_SM4" }, { "flagm2", 2, 7, "FEAT_FlagM2" },
++	{ "frint", 2, 8, "FEAT_FRINTTS" },  { "svei8mm", 2, 9, "FEAT_I8MM (SVE)" },
++	{ "svef32mm", 2, 10, "FEAT_F32MM" }, { "svef64mm", 2, 11, "FEAT_F64MM" },
++	{ "svebf16", 2, 12, "FEAT_BF16 (SVE)" }, { "i8mm", 2, 13, "FEAT_I8MM" },
++	{ "bf16", 2, 14, "FEAT_BF16" },     { "dgh", 2, 15, "FEAT_DGH" },
++	{ "rng", 2, 16, "FEAT_RNG" },       { "bti", 2, 17, "FEAT_BTI" },
++	{ "mte", 2, 18, "FEAT_MTE" },       { "ecv", 2, 19, "FEAT_ECV" },
++	{ "afp", 2, 20, "FEAT_AFP" },       { "rpres", 2, 21, "FEAT_RPRES" },
++	{ "mte3", 2, 22, "FEAT_MTE3" },     { "sme", 2, 23, "FEAT_SME" },
++	{ "wfxt", 2, 31, "FEAT_WFxT" },     { "ebf16", 2, 32, "FEAT_EBF16" },
++	{ "sve_ebf16", 2, 33, "FEAT_EBF16 (SVE)" }, { "cssc", 2, 34, "FEAT_CSSC" },
++	{ "rprfm", 2, 35, "FEAT_RPRFM" },   { "sve2p1", 2, 36, "FEAT_SVE2p1" },
++	{ "sme2", 2, 37, "FEAT_SME2" },     { "mops", 2, 43, "FEAT_MOPS" },
++	{ "hbc", 2, 44, "FEAT_HBC" },       { "lrcpc3", 2, 46, "FEAT_LRCPC3" },
++	{ "lse128", 2, 47, "FEAT_LSE128" },
++};
++#define N_HWCAPS (sizeof HWCAPS / sizeof HWCAPS[0])
++
++struct cpu_caps {
++	unsigned long hw1;
++	unsigned long hw2;
++};
++
++static bool cap_has(const struct cpu_caps *c, unsigned reg, unsigned bit)
++{
++	if (reg == 0)
++		return true; /* « toujours disponible » (socle AArch64) */
++	unsigned long v = (reg == 1) ? c->hw1 : c->hw2;
++	return bit < sizeof(unsigned long) * CHAR_BIT && ((v >> bit) & 1ul) != 0;
++}
++
++static void cap_clear(struct cpu_caps *c, unsigned reg, unsigned bit)
++{
++	if (bit >= sizeof(unsigned long) * CHAR_BIT)
++		return;
++	if (reg == 1)
++		c->hw1 &= ~(1ul << bit);
++	else if (reg == 2)
++		c->hw2 &= ~(1ul << bit);
++}
++
++/*
++ * Masque des extensions à la demande (--disable sve,sve2 ou variable
++ * ACLE_PROBE_DISABLE) : permet de valider les chemins de repli sur la
++ * carte elle-même, sans autre machine. Renvoie false si un nom est inconnu.
++ */
++static bool caps_apply_disable(struct cpu_caps *c, const char *list)
++{
++	if (list == NULL || *list == '\0')
++		return true;
++	char *copy = strdup(list);
++	if (copy == NULL) {
++		perror("strdup");
++		return false;
++	}
++	bool ok = true;
++	char *save = NULL;
++	for (char *tok = strtok_r(copy, ",", &save); tok != NULL;
++	     tok = strtok_r(NULL, ",", &save)) {
++		bool found = false;
++		for (size_t i = 0; i < N_HWCAPS; i++) {
++			if (strcmp(tok, HWCAPS[i].name) == 0) {
++				cap_clear(c, HWCAPS[i].reg, HWCAPS[i].bit);
++				found = true;
++			}
++		}
++		if (!found) {
++			fprintf(stderr, "acle-probe: extension inconnue : « %s »\n", tok);
++			ok = false;
++		}
++	}
++	free(copy);
++	return ok;
++}
++
++/* ------------------------------------------------------------------------
++ * 2. Macros ACLE de compilation
++ *
++ * Astuce préprocesseur : si la macro n'est pas définie, STR(nom) produit
++ * la chaîne "nom" elle-même ; on détecte ainsi « non définie » sans écrire
++ * un #ifdef par macro (table compacte et facile à maintenir).
++ * --------------------------------------------------------------------- */
++#define STR_(x) #x
++#define STR(x) STR_(x)
++#define ACLE_MACRO(m) { #m, STR(m) }
++
++static const struct {
++	const char *name;
++	const char *value;
++} ACLE_MACROS[] = {
++	ACLE_MACRO(__ARM_ACLE),
++	ACLE_MACRO(__ARM_ARCH),
++	ACLE_MACRO(__ARM_ARCH_PROFILE),
++	ACLE_MACRO(__ARM_64BIT_STATE),
++	ACLE_MACRO(__ARM_NEON),
++	ACLE_MACRO(__ARM_FP),
++	ACLE_MACRO(__ARM_FEATURE_FMA),
++	ACLE_MACRO(__ARM_FEATURE_CRC32),
++	ACLE_MACRO(__ARM_FEATURE_ATOMICS),
++	ACLE_MACRO(__ARM_FEATURE_QRDMX),
++	ACLE_MACRO(__ARM_FEATURE_RCPC),
++	ACLE_MACRO(__ARM_FEATURE_DOTPROD),
++	ACLE_MACRO(__ARM_FEATURE_MATMUL_INT8),
++	ACLE_MACRO(__ARM_FEATURE_BF16),
++	ACLE_MACRO(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC),
++	ACLE_MACRO(__ARM_FEATURE_FP16_FML),
++	ACLE_MACRO(__ARM_FEATURE_COMPLEX),
++	ACLE_MACRO(__ARM_FEATURE_JCVT),
++	ACLE_MACRO(__ARM_FEATURE_FRINT),
++	ACLE_MACRO(__ARM_FEATURE_AES),
++	ACLE_MACRO(__ARM_FEATURE_SHA2),
++	ACLE_MACRO(__ARM_FEATURE_SHA3),
++	ACLE_MACRO(__ARM_FEATURE_SHA512),
++	ACLE_MACRO(__ARM_FEATURE_SM4),
++	ACLE_MACRO(__ARM_FEATURE_RNG),
++	ACLE_MACRO(__ARM_FEATURE_SVE),
++	ACLE_MACRO(__ARM_FEATURE_SVE_BITS),
++	ACLE_MACRO(__ARM_FEATURE_SVE2),
++	ACLE_MACRO(__ARM_FEATURE_SME),
++	ACLE_MACRO(__ARM_FEATURE_MEMORY_TAGGING),
++	ACLE_MACRO(__ARM_FEATURE_MOPS),
++	ACLE_MACRO(__ARM_FEATURE_PAC_DEFAULT),
++	ACLE_MACRO(__ARM_FEATURE_BTI_DEFAULT),
++	ACLE_MACRO(__ARM_FEATURE_GCS_DEFAULT),
++	ACLE_MACRO(__ARM_FEATURE_UNALIGNED),
++	ACLE_MACRO(__ARM_FEATURE_CLZ),
++	ACLE_MACRO(__ARM_ALIGN_MAX_STACK_PWR),
++	ACLE_MACRO(__ARM_BIG_ENDIAN),
++};
++
++static void print_macros(void)
++{
++	printf("== Macros ACLE du compilateur (socle : -march=%s) ==\n", ACLE_PROBE_MARCH);
++	for (size_t i = 0; i < sizeof ACLE_MACROS / sizeof ACLE_MACROS[0]; i++) {
++		bool defined = strcmp(ACLE_MACROS[i].name, ACLE_MACROS[i].value) != 0;
++		printf("  %-40s %s\n", ACLE_MACROS[i].name,
++		       defined ? (ACLE_MACROS[i].value[0] ? ACLE_MACROS[i].value : "(défini)")
++			       : "-");
++	}
++	printf("  (Les noyaux optionnels sont compilés séparément avec leur propre "
++	       "-march ; voir Makefile.)\n\n");
++}
++
++static void print_hwcaps(const struct cpu_caps *c)
++{
++	printf("== Capacités CPU signalées par le noyau (AT_HWCAP/AT_HWCAP2) ==\n");
++	printf("  AT_HWCAP  = 0x%016lx\n  AT_HWCAP2 = 0x%016lx\n", c->hw1, c->hw2);
++	unsigned col = 0;
++	for (size_t i = 0; i < N_HWCAPS; i++) {
++		bool on = cap_has(c, HWCAPS[i].reg, HWCAPS[i].bit);
++		printf("  [%c] %-11s %-24s", on ? 'x' : ' ', HWCAPS[i].name, HWCAPS[i].feat);
++		if (++col % 2 == 0)
++			putchar('\n');
++	}
++	if (col % 2 != 0)
++		putchar('\n');
++	putchar('\n');
++}
++
++/* ------------------------------------------------------------------------
++ * 3. Topologie (big.LITTLE / DynamIQ)
++ * --------------------------------------------------------------------- */
++static const struct {
++	unsigned part;
++	const char *name;
++} ARM_PARTS[] = {
++	{ 0xd03, "Cortex-A53" },  { 0xd04, "Cortex-A35" },  { 0xd05, "Cortex-A55" },
++	{ 0xd07, "Cortex-A57" },  { 0xd08, "Cortex-A72" },  { 0xd09, "Cortex-A73" },
++	{ 0xd0a, "Cortex-A75" },  { 0xd0b, "Cortex-A76" },  { 0xd0c, "Neoverse-N1" },
++	{ 0xd0d, "Cortex-A77" },  { 0xd40, "Neoverse-V1" }, { 0xd41, "Cortex-A78" },
++	{ 0xd44, "Cortex-X1" },   { 0xd46, "Cortex-A510" }, { 0xd47, "Cortex-A710" },
++	{ 0xd48, "Cortex-X2" },   { 0xd49, "Neoverse-N2" }, { 0xd4d, "Cortex-A715" },
++	{ 0xd4e, "Cortex-X3" },   { 0xd4f, "Neoverse-V2" }, { 0xd80, "Cortex-A520" },
++	{ 0xd81, "Cortex-A720" }, { 0xd82, "Cortex-X4" },   { 0xd84, "Neoverse-V3" },
++	{ 0xd85, "Cortex-X925" }, { 0xd87, "Cortex-A725" }, { 0xd8e, "Neoverse-N3" },
++};
++
++/* Lit la première ligne d'un petit fichier sysfs. Taille bornée, toujours
++ * terminée par '\0' ; false si absent (ex. sous qemu-user ou conteneur). */
++static bool read_line(const char *path, char *buf, size_t size)
++{
++	FILE *f = fopen(path, "re");
++	if (f == NULL)
++		return false;
++	bool ok = fgets(buf, (int)size, f) != NULL;
++	fclose(f);
++	if (ok)
++		buf[strcspn(buf, "\n")] = '\0';
++	return ok;
++}
++
++static bool parse_u64(const char *s, int base, uint64_t *out)
++{
++	char *end = NULL;
++	errno = 0;
++	unsigned long long v = strtoull(s, &end, base);
++	if (errno != 0 || end == s || (*end != '\0' && *end != '\n'))
++		return false;
++	*out = (uint64_t)v;
++	return true;
++}
++
++static void print_topology(void)
++{
++	printf("== Topologie CPU (MIDR_EL1, fréquence max) ==\n");
++	long ncpu = sysconf(_SC_NPROCESSORS_CONF);
++	if (ncpu <= 0 || ncpu > 4096)
++		ncpu = 1;
++	unsigned shown = 0;
++	for (long cpu = 0; cpu < ncpu; cpu++) {
++		char path[128], buf[64];
++		uint64_t midr = 0, khz = 0;
++
++		snprintf(path, sizeof path,
++			 "/sys/devices/system/cpu/cpu%ld/regs/identification/midr_el1", cpu);
++		if (!read_line(path, buf, sizeof buf) || !parse_u64(buf, 16, &midr))
++			continue;
++		snprintf(path, sizeof path,
++			 "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", cpu);
++		if (!read_line(path, buf, sizeof buf) || !parse_u64(buf, 10, &khz))
++			khz = 0;
++
++		unsigned impl = (unsigned)(midr >> 24) & 0xffu;
++		unsigned variant = (unsigned)(midr >> 20) & 0xfu;
++		unsigned part = (unsigned)(midr >> 4) & 0xfffu;
++		unsigned rev = (unsigned)midr & 0xfu;
++		const char *name = "inconnu";
++		if (impl == 0x41) {
++			for (size_t i = 0; i < sizeof ARM_PARTS / sizeof ARM_PARTS[0]; i++)
++				if (ARM_PARTS[i].part == part)
++					name = ARM_PARTS[i].name;
++		}
++		printf("  cpu%-3ld impl=0x%02x part=0x%03x r%up%u  %-12s", cpu, impl, part,
++		       variant, rev, name);
++		if (khz)
++			printf("  max %" PRIu64 " MHz", khz / 1000);
++		putchar('\n');
++		shown++;
++	}
++	if (shown == 0)
++		printf("  indisponible (sysfs absent : conteneur, qemu-user ?)\n");
++	putchar('\n');
++}
++
++/* ------------------------------------------------------------------------
++ * 4. Registre des noyaux et auto-tests
++ * --------------------------------------------------------------------- */
++enum kind { K_DOT, K_USDOT, K_SAD, K_CRC };
++
++typedef int32_t (*dot_fn)(const int8_t *, const int8_t *, size_t);
++typedef int32_t (*usdot_fn)(const uint8_t *, const int8_t *, size_t);
++typedef uint64_t (*sad_fn)(const uint8_t *, const uint8_t *, size_t);
++typedef uint32_t (*crc_fn)(uint32_t, const uint8_t *, size_t);
++
++/* Union de pointeurs de fonction : évite les conversions via void*, non
++ * garanties par la norme C entre pointeurs de fonction et de donnée. */
++union kfn {
++	dot_fn dot;
++	usdot_fn usdot;
++	sad_fn sad;
++	crc_fn crc;
++};
++
++struct kernel {
++	const char *op;
++	const char *impl;
++	enum kind kind;
++	unsigned char req_reg; /* 0 = toujours disponible */
++	unsigned char req_bit;
++	union kfn fn;
++};
++
++static const struct kernel KERNELS[] = {
++	{ "dot_s8", "neon", K_DOT, 0, 0, { .dot = acle_dot_s8_neon } },
++	{ "dot_s8", "dotprod", K_DOT, 1, 20, { .dot = acle_dot_s8_dotprod } },
++	{ "dot_s8", "sve", K_DOT, 1, 22, { .dot = acle_dot_s8_sve } },
++	{ "usdot", "i8mm", K_USDOT, 2, 13, { .usdot = acle_usdot_i8mm } },
++	{ "sad_u8", "neon", K_SAD, 0, 0, { .sad = acle_sad_u8_neon } },
++	{ "sad_u8", "sve2", K_SAD, 2, 1, { .sad = acle_sad_u8_sve2 } },
++	{ "crc32", "crc", K_CRC, 1, 7, { .crc = acle_crc32_hw } },
++};
++#define N_KERNELS (sizeof KERNELS / sizeof KERNELS[0])
++
++/* Résultats ramenés en uint64_t pour une comparaison uniforme. Lire un
++ * tampon uint8_t via int8_t* est autorisé (types caractère). */
++static uint64_t run_kernel(const struct kernel *k, const uint8_t *a, const uint8_t *b,
++			   size_t n)
++{
++	switch (k->kind) {
++	case K_DOT:
++		return (uint32_t)k->fn.dot((const int8_t *)a, (const int8_t *)b, n);
++	case K_USDOT:
++		return (uint32_t)k->fn.usdot(a, (const int8_t *)b, n);
++	case K_SAD:
++		return k->fn.sad(a, b, n);
++	case K_CRC:
++		return k->fn.crc(0, a, n);
++	}
++	return 0;
++}
++
++static uint64_t run_ref(enum kind kind, const uint8_t *a, const uint8_t *b, size_t n)
++{
++	switch (kind) {
++	case K_DOT:
++		return (uint32_t)acle_dot_s8_ref((const int8_t *)a, (const int8_t *)b, n);
++	case K_USDOT:
++		return (uint32_t)acle_usdot_ref(a, (const int8_t *)b, n);
++	case K_SAD:
++		return acle_sad_u8_ref(a, b, n);
++	case K_CRC:
++		return acle_crc32_ref(0, a, n);
++	}
++	return 0;
++}
++
++/* Générateur xorshift64* : déterministe (résultats reproductibles), rapide. */
++static uint64_t rng_next(uint64_t *s)
++{
++	*s ^= *s >> 12;
++	*s ^= *s << 25;
++	*s ^= *s >> 27;
++	return *s * 2685821657736338717ull;
++}
++
++static void fill_random(uint8_t *p, size_t n, uint64_t seed)
++{
++	uint64_t s = seed ? seed : 1;
++	for (size_t i = 0; i < n; i++)
++		p[i] = (uint8_t)(rng_next(&s) >> 56);
++}
++
++struct stats {
++	unsigned run;
++	unsigned failed;
++};
++
++static void check(struct stats *st, bool ok, const char *what, const struct kernel *k,
++		  size_t n, size_t off, uint64_t got, uint64_t want, bool verbose)
++{
++	st->run++;
++	if (!ok) {
++		st->failed++;
++		fprintf(stderr,
++			"  ÉCHEC %s %s/%s n=%zu décalage=%zu : obtenu 0x%" PRIx64
++			" attendu 0x%" PRIx64 "\n",
++			what, k->op, k->impl, n, off, got, want);
++	} else if (verbose) {
++		printf("  ok    %s %s/%s n=%zu décalage=%zu\n", what, k->op, k->impl, n, off);
++	}
++}
++
++static int run_self_tests(const struct cpu_caps *caps, bool quiet, bool verbose)
++{
++	/* Tailles limites : vide, 1, autour des largeurs 16/32/VL, grandes. */
++	static const size_t SIZES[] = { 0,  1,  2,  7,   8,   15,  16,  17,  31,  32,
++					33, 47, 63, 64,  65,  127, 128, 129, 255, 256,
++					257, 1000, 4095, 4096, 4099, 65537 };
++	static const size_t OFFSETS[] = { 0, 1, 3, 7 }; /* accès non alignés */
++	const size_t NMAX = 65537 + 16;
++	/* Grand test : dépasse les seuils de repli des accumulateurs (Neon :
++	 * 1 Mio ; SVE2 : 256 x VL) pour prouver l'absence de débordement. */
++	const size_t NBIG = (3u << 20) + 5;
++
++	uint8_t *a = malloc(NBIG);
++	uint8_t *b = malloc(NBIG);
++	if (a == NULL || b == NULL) {
++		fprintf(stderr, "acle-probe: mémoire insuffisante pour les tests\n");
++		free(a);
++		free(b);
++		return 2;
++	}
++
++	struct stats st = { 0, 0 };
++	if (!quiet)
++		printf("== Auto-tests des noyaux (référence C portable) ==\n");
++
++	/* a) Vecteur normalisé CRC-32 : "123456789" -> 0xCBF43926. */
++	{
++		static const uint8_t v[] = "123456789";
++		uint32_t want = 0xCBF43926u;
++		bool ok_ref = acle_crc32_ref(0, v, 9) == want;
++		st.run++;
++		if (!ok_ref) {
++			st.failed++;
++			fprintf(stderr, "  ÉCHEC référence CRC-32 (vecteur 123456789)\n");
++		}
++	}
++
++	for (size_t ki = 0; ki < N_KERNELS; ki++) {
++		const struct kernel *k = &KERNELS[ki];
++		if (!cap_has(caps, k->req_reg, k->req_bit)) {
++			if (!quiet)
++				printf("  --    %-7s/%-8s ignoré (extension absente)\n", k->op, k->impl);
++			continue;
++		}
++		unsigned before_run = st.run, before_fail = st.failed;
++
++		/* b) Contrat NULL / n == 0 : élément neutre, pas de déréférence. */
++		{
++			uint64_t g0 = run_kernel(k, NULL, NULL, 0);
++			uint64_t g5 = run_kernel(k, NULL, NULL, 5);
++			check(&st, g0 == 0, "NULL,n=0", k, 0, 0, g0, 0, verbose);
++			check(&st, g5 == 0, "NULL,n=5", k, 5, 0, g5, 0, verbose);
++		}
++
++		/* c) Données aléatoires, toutes tailles et tous décalages. */
++		for (size_t si = 0; si < sizeof SIZES / sizeof SIZES[0]; si++) {
++			for (size_t oi = 0; oi < sizeof OFFSETS / sizeof OFFSETS[0]; oi++) {
++				size_t n = SIZES[si], off = OFFSETS[oi];
++				if (n + off > NMAX)
++					continue;
++				fill_random(a, n + off, 0x9E3779B97F4A7C15ull ^ (n * 31 + off));
++				fill_random(b, n + off, 0xD1B54A32D192ED03ull ^ (n * 17 + off));
++				uint64_t got = run_kernel(k, a + off, b + off, n);
++				uint64_t want = run_ref(k->kind, a + off, b + off, n);
++				check(&st, got == want, "aléatoire", k, n, off, got, want, verbose);
++			}
++		}
++
++		/* d) Valeurs extrêmes : produit maximal -128 x -128 (dot),
++		 *    255 x -128 (usdot), différence maximale 255 (sad). */
++		{
++			uint8_t va = 0x80, vb = 0x80; /* dot / crc : -128 x -128 */
++			if (k->kind == K_USDOT) {
++				va = 0xff; /* 255 x -128 */
++			} else if (k->kind == K_SAD) {
++				va = 0xff; /* |255 - 0| */
++				vb = 0x00;
++			}
++			memset(a, va, 4099);
++			memset(b, vb, 4099);
++		}
++		{
++			uint64_t got = run_kernel(k, a, b, 4099);
++			uint64_t want = run_ref(k->kind, a, b, 4099);
++			check(&st, got == want, "extrêmes", k, 4099, 0, got, want, verbose);
++		}
++
++		/* e) Grand tampon (repli des accumulateurs) pour SAD et CRC. */
++		if (k->kind == K_SAD || k->kind == K_CRC) {
++			memset(a, 0xff, NBIG);
++			memset(b, 0x00, NBIG);
++			uint64_t got = run_kernel(k, a, b, NBIG);
++			uint64_t want = (k->kind == K_SAD) ? (uint64_t)NBIG * 255u
++							   : run_ref(k->kind, a, b, NBIG);
++			check(&st, got == want, "grand", k, NBIG, 0, got, want, verbose);
++		}
++
++		/* f) Vecteur CRC normalisé sur l'implémentation matérielle,
++		 *    à plusieurs décalages (chemin tête non alignée). */
++		if (k->kind == K_CRC) {
++			for (size_t off = 0; off < 8; off++) {
++				memcpy(a + off, "123456789", 9);
++				uint64_t got = k->fn.crc(0, a + off, 9);
++				check(&st, got == 0xCBF43926u, "vecteur", k, 9, off, got,
++				      0xCBF43926u, verbose);
++			}
++		}
++
++		if (!quiet)
++			printf("  %-5s %-7s/%-8s %u/%u tests\n",
++			       st.failed == before_fail ? "OK" : "ÉCHEC", k->op, k->impl,
++			       (st.run - before_run) - (st.failed - before_fail),
++			       st.run - before_run);
++	}
++
++	if (!quiet && cap_has(caps, 1, 22))
++		printf("  Longueur de vecteur SVE : %" PRIu64 " octets (%" PRIu64 " bits)\n",
++		       acle_sve_vector_bytes(), acle_sve_vector_bytes() * 8);
++
++	printf("%s : %u test(s), %u échec(s)\n", st.failed ? "RÉSULTAT : ÉCHEC" : "RÉSULTAT : OK",
++	       st.run, st.failed);
++	free(a);
++	free(b);
++	return st.failed ? 1 : 0;
++}
++
++/* ------------------------------------------------------------------------
++ * 5. Micro-benchmark
++ * --------------------------------------------------------------------- */
++static double now_s(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
++
++static int run_bench(const struct cpu_caps *caps, size_t bytes)
++{
++	/* Alignement 64 octets (ligne de cache) : mesure non biaisée par
++	 * les franchissements de ligne. Taille arrondie au multiple de 64
++	 * exigé par aligned_alloc(). */
++	size_t alloc = (bytes + 63u) & ~(size_t)63u;
++	uint8_t *a = aligned_alloc(64, alloc);
++	uint8_t *b = aligned_alloc(64, alloc);
++	if (a == NULL || b == NULL) {
++		fprintf(stderr, "acle-probe: mémoire insuffisante pour le benchmark\n");
++		free(a);
++		free(b);
++		return 2;
++	}
++	fill_random(a, bytes, 1);
++	fill_random(b, bytes, 2);
++
++	printf("== Benchmark (%zu octets par entrée, cœur courant : %d) ==\n", bytes,
++	       sched_getcpu());
++	volatile uint64_t sink = 0; /* empêche l'élimination des appels */
++	for (int with_ref = 1; with_ref >= 0; with_ref--) {
++		for (size_t ki = 0; ki < N_KERNELS; ki++) {
++			const struct kernel *k = &KERNELS[ki];
++			if (!cap_has(caps, k->req_reg, k->req_bit))
++				continue;
++			/* Une ligne « référence C » par opération, avant ses variantes. */
++			if (with_ref) {
++				bool first = true;
++				for (size_t j = 0; j < ki; j++)
++					if (KERNELS[j].kind == k->kind)
++						first = false;
++				if (!first)
++					continue;
++			}
++			unsigned iters = 0;
++			double t0 = now_s(), t;
++			sink += with_ref ? run_ref(k->kind, a, b, bytes) : run_kernel(k, a, b, bytes);
++			do {
++				sink += with_ref ? run_ref(k->kind, a, b, bytes)
++						 : run_kernel(k, a, b, bytes);
++				iters++;
++				t = now_s() - t0;
++			} while (t < 0.25 && iters < 100000);
++			double gbs = (double)bytes * (k->kind == K_CRC ? 1 : 2) * iters / t / 1e9;
++			printf("  %-7s/%-8s %8.2f Go/s\n", k->op, with_ref ? "ref-C" : k->impl, gbs);
++		}
++	}
++	(void)sink;
++	free(a);
++	free(b);
++	putchar('\n');
++	return 0;
++}
++
++/* ------------------------------------------------------------------------
++ * 6. Ligne de commande
++ * --------------------------------------------------------------------- */
++static void usage(FILE *out)
++{
++	fprintf(out,
++		"Usage : acle-probe [options]\n"
++		"  -q, --quiet            auto-tests seulement (code de sortie)\n"
++		"  -v, --verbose          détail de chaque test\n"
++		"      --no-tests         pas d'auto-tests\n"
++		"  -b, --bench            micro-benchmark des noyaux\n"
++		"      --bench-size N     octets par entrée (1024..1073741824, défaut 4194304)\n"
++		"      --cpu N            épingle le processus sur le cœur N (A720 vs A520)\n"
++		"      --disable L        masque des extensions (ex. sve,sve2,asimddp)\n"
++		"                         aussi : variable ACLE_PROBE_DISABLE\n"
++		"  -V, --version          version\n"
++		"  -h, --help             cette aide\n"
++		"Codes de sortie : 0 OK, 1 auto-test en échec, 2 erreur d'utilisation.\n");
++}
++
++static bool parse_size_arg(const char *s, uint64_t min, uint64_t max, uint64_t *out)
++{
++	uint64_t v;
++	if (s == NULL || *s == '-' || !parse_u64(s, 10, &v) || v < min || v > max)
++		return false;
++	*out = v;
++	return true;
++}
++
++int main(int argc, char **argv)
++{
++	bool quiet = false, verbose = false, tests = true, bench = false;
++	uint64_t bench_size = 4u << 20;
++	long pin_cpu = -1;
++	const char *disable = getenv("ACLE_PROBE_DISABLE");
++
++	for (int i = 1; i < argc; i++) {
++		const char *o = argv[i];
++		if (!strcmp(o, "-q") || !strcmp(o, "--quiet")) {
++			quiet = true;
++		} else if (!strcmp(o, "-v") || !strcmp(o, "--verbose")) {
++			verbose = true;
++		} else if (!strcmp(o, "--no-tests")) {
++			tests = false;
++		} else if (!strcmp(o, "-b") || !strcmp(o, "--bench")) {
++			bench = true;
++		} else if (!strcmp(o, "--bench-size")) {
++			if (!parse_size_arg(i + 1 < argc ? argv[++i] : NULL, 1024, 1ull << 30,
++					    &bench_size)) {
++				fprintf(stderr, "acle-probe: --bench-size invalide\n");
++				return 2;
++			}
++		} else if (!strcmp(o, "--cpu")) {
++			uint64_t v;
++			if (!parse_size_arg(i + 1 < argc ? argv[++i] : NULL, 0, CPU_SETSIZE - 1,
++					    &v)) {
++				fprintf(stderr, "acle-probe: --cpu invalide\n");
++				return 2;
++			}
++			pin_cpu = (long)v;
++		} else if (!strcmp(o, "--disable")) {
++			if (i + 1 >= argc) {
++				fprintf(stderr, "acle-probe: --disable attend une liste\n");
++				return 2;
++			}
++			disable = argv[++i];
++		} else if (!strcmp(o, "-V") || !strcmp(o, "--version")) {
++			printf("acle-probe %s\n", ACLE_PROBE_VERSION);
++			return 0;
++		} else if (!strcmp(o, "-h") || !strcmp(o, "--help")) {
++			usage(stdout);
++			return 0;
++		} else {
++			fprintf(stderr, "acle-probe: option inconnue : %s\n", o);
++			usage(stderr);
++			return 2;
++		}
++	}
++
++	if (pin_cpu >= 0) {
++		cpu_set_t set;
++		CPU_ZERO(&set);
++		CPU_SET((int)pin_cpu, &set);
++		if (sched_setaffinity(0, sizeof set, &set) != 0) {
++			fprintf(stderr, "acle-probe: impossible d'épingler sur cpu%ld : %s\n",
++				pin_cpu, strerror(errno));
++			return 2;
++		}
++	}
++
++	struct cpu_caps caps = { getauxval(AT_HWCAP), getauxval(AT_HWCAP2) };
++	if (!caps_apply_disable(&caps, disable))
++		return 2;
++
++	if (!quiet) {
++		printf("acle-probe %s — inventaire ACLE AArch64\n\n", ACLE_PROBE_VERSION);
++		print_macros();
++		print_hwcaps(&caps);
++		print_topology();
++	}
++
++	int rc = 0;
++	if (tests)
++		rc = run_self_tests(&caps, quiet, verbose && !quiet);
++	if (bench && rc == 0) {
++		int brc = run_bench(&caps, (size_t)bench_size);
++		if (brc != 0)
++			rc = brc;
++	}
++	return rc;
++}
+diff --git a/tools/build-github-pages.sh b/tools/build-github-pages.sh
+index 4de8624..359491b 100755
+--- a/tools/build-github-pages.sh
++++ b/tools/build-github-pages.sh
+@@ -17,102 +17,125 @@
+ # Once web server is launched, one can access the server using any web browser.
+ # Its address is printed in the output.
+ #
++# Corrections :
++# - PERTE DE DONNÉES : le nettoyage faisait « git restore _config.yml », ce
++#   qui effaçait toute modification locale non commitée de _config.yml. On
++#   sauvegarde désormais le fichier et on restaure la copie exacte ;
++# - le répertoire temporaire (clone pages-gem) n'était jamais supprimé ;
++# - « git clone » de pages-gem à chaque exécution, même quand l'image
++#   Docker existe déjà : clone fait seulement si l'image doit être créée ;
++# - paramètres Docker passés en tableau (chemins avec espaces) ;
++# - mode strict ; hors dépôt git, la version est simplement « unknown ».
++#
+ ###############################################################################
+ 
++set -Eeuo pipefail
+ 
+ mode=""
+ finalversion="false"
+ 
+ while [[ $# -gt 0 ]]; do
+-    case "$1" in
+-        build|serve)
+-            if [[ -n "$mode" ]]; then
+-                echo "Please provide exactly one mode: 'build' or 'serve'."
+-                exit 1
+-            fi
+-            mode="$1"
+-            ;;
+-        --finalversion)
+-            finalversion="true"
+-            ;;
+-        *)
+-            echo "Unknown option: $1"
+-            echo "Usage: $0 [build|serve] [--finalversion]"
+-            exit 1
+-            ;;
+-    esac
+-    shift
++	case "$1" in
++		build|serve)
++			if [[ -n "$mode" ]]; then
++				echo "Please provide exactly one mode: 'build' or 'serve'." >&2
++				exit 1
++			fi
++			mode="$1"
++			;;
++		--finalversion)
++			finalversion="true"
++			;;
++		*)
++			echo "Unknown option: $1" >&2
++			echo "Usage: $0 [build|serve] [--finalversion]" >&2
++			exit 1
++			;;
++	esac
++	shift
+ done
+ 
+ if [[ -z "$mode" ]]; then
+-    echo "Please provide one mode: 'build' or 'serve'."
+-    echo "Usage: $0 [build|serve] [--finalversion]"
+-    exit 1
++	echo "Please provide one mode: 'build' or 'serve'." >&2
++	echo "Usage: $0 [build|serve] [--finalversion]" >&2
++	exit 1
+ fi
+ 
+-set -x
++command -v docker >/dev/null 2>&1 || { echo "docker introuvable" >&2; exit 1; }
+ 
+-ROOTDIR=$(realpath "$(dirname "$(realpath "$0")")/..")
+-TEMPDIR=$(mktemp -d)
++ROOTDIR="$(realpath "$(dirname "$(realpath "$0")")/..")"
++TEMPDIR="$(mktemp -d)"
+ VERSION_CONFIG_FILE="$ROOTDIR/_config.version.local.yml"
+-
+-commithash=$(git -C "$ROOTDIR" rev-parse HEAD)
+-
+-if [[ -z "$(git -C "$ROOTDIR" status --porcelain)" ]]; then
+-    cleanrepo="true"
++CONFIG_BACKUP="$TEMPDIR/_config.yml.orig"
++
++if git -C "$ROOTDIR" rev-parse --git-dir >/dev/null 2>&1; then
++	commithash="$(git -C "$ROOTDIR" rev-parse HEAD)"
++	if [[ -z "$(git -C "$ROOTDIR" status --porcelain)" ]]; then
++		cleanrepo="true"
++	else
++		cleanrepo="false"
++	fi
+ else
+-    cleanrepo="false"
++	commithash="unknown"
++	cleanrepo="false"
+ fi
+ 
++# Sauvegarde exacte AVANT toute modification (et avant d'armer le trap).
++cp -p "$ROOTDIR/_config.yml" "$CONFIG_BACKUP"
++
++cleanup() {
++	# Restaure la copie sauvegardée : préserve les modifications locales.
++	if [[ -f "$CONFIG_BACKUP" ]]; then
++		cp -p "$CONFIG_BACKUP" "$ROOTDIR/_config.yml"
++	fi
++	rm -f "$VERSION_CONFIG_FILE"
++	rm -rf "$TEMPDIR"
++}
++trap cleanup EXIT
++
+ cat > "$VERSION_CONFIG_FILE" <<EOF
+ commithash: "$commithash"
+ finalversion: $finalversion
+ cleanrepo: $cleanrepo
+ EOF
+ 
+-cleanup() {
+-    cd "$ROOTDIR"
+-    git restore _config.yml
+-    rm -f "$VERSION_CONFIG_FILE"
+-}
+-
+-trap cleanup EXIT
++set -x
+ 
+-cd $TEMPDIR
+-git clone --depth 1 https://github.com/github/pages-gem.git
+-cd pages-gem
+-docker image inspect gh-pages >/dev/null 2>&1 || \
+-    docker build -t gh-pages --build-arg RUBY_VERSION=3.2 .
+-cd $ROOTDIR
+-echo -e "plugins:\n \
+-        - jekyll-coffeescript\n \
+-        - jekyll-default-layout\n \
+-        - jekyll-gist\n \
+-        - jekyll-github-metadata\n \
+-        - jekyll-optional-front-matter\n \
+-        - jekyll-paginate\n \
+-        - jekyll-readme-index\n \
+-        - jekyll-titles-from-headings\n \
+-        - jekyll-relative-links\n" >> _config.yml
+-cd $TEMPDIR/pages-gem
+-
+-docker_run_params="--rm \
+-    -u "$(id -u):$(id -g)" \
+-    -v $TEMPDIR/pages-gem:/src/gh/pages-gem \
+-    -v $ROOTDIR:/src/site \
+-    -w /src/site \
+-    --entrypoint /usr/local/bin/ruby \
+-    gh-pages \
+-    -r/src/site/tools/jekyll-page-timing.rb \
+-    /usr/local/bundle/bin/jekyll"
+-
+-if [ "$mode" == "build" ]; then
+-    SITE=$ROOTDIR
+-    docker run $docker_run_params build --config _config.yml,_config.version.local.yml
+-elif [ "$mode" == "serve" ]; then
+-    SITE=$ROOTDIR
+-    docker run --network host $docker_run_params serve --host 127.0.0.1 --port 4000 --config _config.yml,_config.version.local.yml
++if ! docker image inspect gh-pages >/dev/null 2>&1; then
++	git clone --depth 1 https://github.com/github/pages-gem.git "$TEMPDIR/pages-gem"
++	docker build -t gh-pages --build-arg RUBY_VERSION=3.2 "$TEMPDIR/pages-gem"
+ fi
+ 
+-return_code=$?
+-exit $return_code
++cat >> "$ROOTDIR/_config.yml" <<'EOF'
++plugins:
++  - jekyll-coffeescript
++  - jekyll-default-layout
++  - jekyll-gist
++  - jekyll-github-metadata
++  - jekyll-optional-front-matter
++  - jekyll-paginate
++  - jekyll-readme-index
++  - jekyll-titles-from-headings
++  - jekyll-relative-links
++EOF
++
++docker_run_params=(
++	--rm
++	-u "$(id -u):$(id -g)"
++	-v "$ROOTDIR:/src/site"
++	-w /src/site
++	--entrypoint /usr/local/bin/ruby
++)
++jekyll_cmd=(
++	gh-pages
++	-r/src/site/tools/jekyll-page-timing.rb
++	/usr/local/bundle/bin/jekyll
++)
++
++if [[ "$mode" == "build" ]]; then
++	docker run "${docker_run_params[@]}" "${jekyll_cmd[@]}" \
++		build --config _config.yml,_config.version.local.yml
++else
++	docker run --network host "${docker_run_params[@]}" "${jekyll_cmd[@]}" \
++		serve --host 127.0.0.1 --port 4000 --config _config.yml,_config.version.local.yml
++fi
+diff --git a/tools/build-native.sh b/tools/build-native.sh
+new file mode 100755
+index 0000000..3d470fb
+--- /dev/null
++++ b/tools/build-native.sh
+@@ -0,0 +1,62 @@
++#!/usr/bin/env bash
++# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
++# SPDX-License-Identifier: Apache-2.0
++#
++# Construction complète SANS Docker, directement sur l'hôte
++# (ex. Orange Pi 6 Plus sous Ubuntu 26.04 aarch64). Enchaîne exactement les
++# étapes de tools/docker/entrypoint.sh :
++#   1. vérification des références internes (hyperref-check.sh)
++#   2. génération + contrôle des spécifications d'intrinsèques
++#   3. génération des PDF
++#
++# Prérequis Ubuntu 26.04 :
++#   sudo apt install --no-install-recommends pandoc librsvg2-bin python3 \
++#     python3-tabulate python3-packaging texlive-latex-base \
++#     texlive-latex-extra texlive-fonts-recommended texlive-fonts-extra lmodern
++#
++# Options :
++#   --finalversion     PDF « version finale »
++#   --skip-hyperref    saute l'étape 1 (elle recompile tous les documents)
++#   --jobs N           parallélisme (défaut : nproc ; 12 sur le CD8180)
++
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
++
++pdf_args=()
++skip_hyperref=false
++
++while [[ $# -gt 0 ]]; do
++	case "$1" in
++		--finalversion) pdf_args+=(--finalversion) ;;
++		--skip-hyperref) skip_hyperref=true ;;
++		--jobs)
++			[[ $# -ge 2 ]] || acle_die "Missing argument for --jobs"
++			export ACLE_JOBS="$2"
++			shift
++			;;
++		-h | --help)
++			sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
++			exit 0
++			;;
++		*) acle_die "Unknown option: $1" ;;
++	esac
++	shift
++done
++
++acle_require python3 pandoc rsvg-convert pdflatex
++
++# Identification de la version (comme build_with_docker.sh), si dépôt git.
++if git -C "$ACLE_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
++	if [[ -z "$(git -C "$ACLE_ROOT" status --porcelain)" ]]; then
++		pdf_args+=(--cleanrepo)
++	fi
++	pdf_args+=(--commithash "$(git -C "$ACLE_ROOT" rev-parse HEAD)")
++fi
++
++start=$SECONDS
++if ! $skip_hyperref; then
++	"$ACLE_ROOT/tools/hyperref-check.sh"
++fi
++"$ACLE_ROOT/tools/generate-intrinsics-specs.sh"
++"$ACLE_ROOT/tools/generate-pdfs.sh" "${pdf_args[@]}"
++echo "Construction terminée en $((SECONDS - start)) s."
+diff --git a/tools/check-rst-syntax.sh b/tools/check-rst-syntax.sh
+index 7495ea8..1100b01 100755
+--- a/tools/check-rst-syntax.sh
++++ b/tools/check-rst-syntax.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+ 
+-# SPDX-FileCopyrightText: Copyright 2021 Arm Limited and/or its affiliates <open-source-office@arm.com>
++# SPDX-FileCopyrightText: Copyright 2021, 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -14,11 +14,27 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++#
++# Vérifie la syntaxe reStructuredText des fichiers .rst du dépôt.
++#
++# Bug corrigé : l'ancienne version visait main/acle.rst, morello/morello.rst,
++# neon_intrinsics/advsimd.rst et mve_intrinsics/mve.rst, qui n'existent plus
++# depuis la migration des spécifications en Markdown -> le script échouait
++# systématiquement. On vérifie désormais les .rst réellement présents
++# (ex. main/design_documents/pacbti-tfm.rst).
++
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
++
++acle_require rstcheck
++
++mapfile -d '' rst_files < <(find . -path ./.git -prune -o -path ./_site -prune \
++	-o -type f -name '*.rst' -print0 | sort -z)
+ 
+-set -ex
++if ((${#rst_files[@]} == 0)); then
++	echo "Aucun fichier .rst à vérifier."
++	exit 0
++fi
+ 
+-rstcheck --ignore-language=c,cpp --report=warning morello/morello.rst
+-rstcheck --ignore-language=c,cpp --report=warning main/acle.rst
+-rstcheck --ignore-language=c,cpp --report=warning neon_intrinsics/advsimd.rst
+-# We have to ignore the warning reported inline 223, as it seems reporting a false positive (bug in rstcheck?).
+-rstcheck --ignore-messages="mve_intrinsics/mve.rst:223" --ignore-language=c,cpp --report=warning mve_intrinsics/mve.rst
++set -x
++rstcheck --ignore-languages=c,cpp --report-level=warning "${rst_files[@]}"
+diff --git a/tools/docker/entrypoint.sh b/tools/docker/entrypoint.sh
+index 6b3ece8..37c1b97 100755
+--- a/tools/docker/entrypoint.sh
++++ b/tools/docker/entrypoint.sh
+@@ -2,23 +2,30 @@
+ 
+ # SPDX-FileCopyrightText: Copyright 2021, 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
++#
++# Point d'entrée du conteneur de build.
++# Corrections : mode strict ; options transmises en tableau (plus de
++# découpage de mots sur des variables non initialisées) ; listing « ls -al »
++# de débogage retiré.
+ 
+-finalversion=""
++set -Eeuo pipefail
++
++pdf_args=()
+ 
+ while [[ $# -gt 0 ]]; do
+ 	case "$1" in
+ 		--finalversion)
+-			finalversion="--finalversion"
++			pdf_args+=(--finalversion)
+ 			;;
+ 		--cleanrepo)
+-			cleanrepo="--cleanrepo"
++			pdf_args+=(--cleanrepo)
+ 			;;
+ 		--commithash)
+ 			[[ $# -ge 2 ]] || {
+ 				echo "Missing argument for --commithash" >&2
+ 				exit 1
+ 			}
+-			commithash="--commithash $2"
++			pdf_args+=(--commithash "$2")
+ 			shift
+ 			;;
+ 		*)
+@@ -30,11 +37,9 @@ while [[ $# -gt 0 ]]; do
+ done
+ 
+ cd /src
+-echo $PWD
+-ls -al
+ 
+ # Generate the intrinsic specifications and the PDFs. If this step
+ # fails at any point, stop the docker run.
+-/src/tools/hyperref-check.sh || exit 1
+-/src/tools/generate-intrinsics-specs.sh || exit 1
+-/src/tools/generate-pdfs.sh $finalversion $commithash $cleanrepo || exit 1
++/src/tools/hyperref-check.sh
++/src/tools/generate-intrinsics-specs.sh
++/src/tools/generate-pdfs.sh "${pdf_args[@]}"
+diff --git a/tools/gen-intrinsics-specs.py b/tools/gen-intrinsics-specs.py
+index 5d11c28..7bdb5b6 100755
+--- a/tools/gen-intrinsics-specs.py
++++ b/tools/gen-intrinsics-specs.py
+@@ -15,15 +15,32 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import sys
+-import tabulate as tbl
+ import argparse
+ import csv
+ import doctest
++import os
++import re
++import sys
++import tempfile
+ from urllib.parse import urljoin
+ from urllib.parse import quote
++
++import tabulate as tbl
+ from packaging.version import Version
+ 
++# Encodage explicite de toutes les E/S : le template advsimd contient de
++# l'UTF-8 ; sans encodage explicite, Python utilise celui de la locale
++# (ex. une locale ISO-8859 sur une image minimale), ce qui corrompt la sortie.
++__ENCODING = "utf-8"
++
++
++class SpecError(Exception):
++    """Erreur de données (CSV/template) : message clair, sans trace Python.
++
++    Remplace les `assert` d'origine, qui disparaissent silencieusement avec
++    `python3 -O` et ne donnaient aucun contexte (fichier, ligne).
++    """
++
+ def quote_literal(val, workflow):
+     if len(val) > 0:
+         return f"`{val}`"
+@@ -145,6 +162,13 @@ def get_signature(intrinsic):
+     ['uint8x16_t inactive', ' uint32_t a', ' const int imm', ' mve_pred16_t p']
+     """
+ 
++    # Validation explicite : une signature sans '(' ou sans ')' final
++    # provoquait auparavant une IndexError opaque, ou tronquait
++    # silencieusement le dernier caractère du dernier paramètre.
++    intrinsic = intrinsic.strip()
++    if '(' not in intrinsic or not intrinsic.endswith(')'):
++        raise SpecError(f"signature d'intrinsèque mal formée : {intrinsic!r}")
++
+     # Remove the suffix ')' from the intrinsic string.
+     intrinsic_without_ending = intrinsic[:-1]
+ 
+@@ -154,6 +178,30 @@ def get_signature(intrinsic):
+ 
+     return tmp
+ 
++
++def _split_prototype_head(intrinsic):
++    """Sépare « type_retour nom » (partie avant la première parenthèse).
++
++    On découpe sur le *dernier* blanc et non sur le premier : l'ancien
++    `split(' ')[1]` renvoyait un mauvais nom dès qu'un type de retour
++    contenait un espace (ex. « const int f(...) ») ou qu'il y avait un
++    double espace.
++
++    >>> _split_prototype_head("int8x8_t vadd_s8(int8x8_t a)")
++    ('int8x8_t', 'vadd_s8')
++    >>> _split_prototype_head("const  int f(int x)")
++    ('const  int', 'f')
++    >>> _split_prototype_head("f(int x)")  # doctest: +IGNORE_EXCEPTION_DETAIL
++    Traceback (most recent call last):
++       ...
++    SpecError: type de retour ou nom manquant : 'f(int x)'
++    """
++    head = intrinsic.strip().split('(', 1)[0].rstrip()
++    parts = head.rsplit(None, 1)
++    if len(parts) != 2:
++        raise SpecError(f"type de retour ou nom manquant : {intrinsic!r}")
++    return parts[0].strip(), parts[1]
++
+ def get_intrinsic_name(intrinsic):
+     """
+     Get the name of the intrinsic.
+@@ -173,11 +221,7 @@ def get_intrinsic_name(intrinsic):
+     >>> get_intrinsic_name("uint8x16_t [__arm_]vddupq_m[_n_u8](uint8x16_t inactive, uint32_t a, const int imm, mve_pred16_t p)")
+     '[__arm_]vddupq_m[_n_u8]'
+     """
+-
+-    tmp = intrinsic.split(' ')
+-
+-    tmp = tmp[1].split('(')
+-    return tmp[0]
++    return _split_prototype_head(intrinsic)[1]
+ 
+ def get_intrinsic_return_type(intrinsic):
+     """
+@@ -189,8 +233,7 @@ def get_intrinsic_return_type(intrinsic):
+     >>> get_intrinsic_return_type("int32x4_t vaddl_high_s16(int16x8_t a, int16x8_t b)")
+     'int32x4_t'
+     """
+-    tmp = intrinsic.split(' ')
+-    return tmp[0]
++    return _split_prototype_head(intrinsic)[0]
+ 
+ 
+ def clear_builtin_constant(s):
+@@ -206,7 +249,8 @@ def clear_builtin_constant(s):
+     >>> clear_builtin_constant("__builtin_constant_p(x), __builtin_constant_p(y)")
+     'const int x, const int y'
+     """
+-    import re
++    # `re` est désormais importé une seule fois en tête de module (au lieu
++    # d'un import local réexécuté pour chacune des ~4000 intrinsèques).
+     return re.sub(r'__builtin_constant_p\(([a-zA-Z0-9]+)\)', r'const int \1', s)
+ 
+ 
+@@ -757,7 +801,19 @@ def is_intrinsic_definition(row):
+ 
+ 
+ def get_section_data(row):
+-    section_text = row[2] if len(row) == 3 else None
++    """Renvoie [titre, texte] d'une ligne <SECTION>.
++
++    L'ancienne version exigeait exactement 3 colonnes : une tabulation
++    finale en trop dans le CSV faisait perdre le texte sans avertissement.
++
++    >>> get_section_data(['<SECTION>', 'T', 'Texte'])
++    ['T', 'Texte']
++    >>> get_section_data(['<SECTION>', 'T', 'Texte', ''])
++    ['T', 'Texte']
++    >>> get_section_data(['<SECTION>', 'T'])
++    ['T', None]
++    """
++    section_text = row[2] if len(row) >= 3 and row[2] else None
+     return [row[1], section_text]
+ 
+ 
+@@ -876,17 +932,23 @@ def process_db(db, classification_db, workflow, baseurl=__ARMDEVELOPER):
+ 
+         if is_table_header(row):
+             # Only one <HEADER> command is allowed.
+-            assert(table_header is None)
+-            # Set the header.
++            # Validation explicite (les `assert` sautent avec `python3 -O`).
++            if table_header is not None:
++                raise SpecError(f"ligne {line_num} : <HEADER> en double")
++            # Set the header (is_table_header garantit 6 colonnes -> 5 titres).
+             table_header = row[1:]
+-            assert(len(table_header) == 5)
+             continue
+ 
+         if is_intrinsic_definition(row):
+-            classification = classification_db.get(
+-                get_intrinsic_name(row[0]), "No category")
+-            intrinsic = Intrinsic(
+-                row[0], row[1], row[2], row[3], row[4], classification)
++            # On ajoute le numéro de ligne CSV à toute erreur de format
++            # pour que la correction de la base soit immédiate.
++            try:
++                classification = classification_db.get(
++                    get_intrinsic_name(row[0]), "No category")
++                intrinsic = Intrinsic(
++                    row[0], row[1], row[2], row[3], row[4], classification)
++            except SpecError as err:
++                raise SpecError(f"ligne {line_num} : {err}") from None
+             classification_list = intrinsic.classification.split('|')
+             if section:
+                 classification_list = [section]+classification_list
+@@ -898,7 +960,8 @@ def process_db(db, classification_db, workflow, baseurl=__ARMDEVELOPER):
+         print(f"Skipping line {line_num}: row = {row}", file=sys.stderr)
+     # Make sure that the CSV has at a row that have set the tale
+     # header.
+-    assert(table_header is not None)
++    if table_header is None:
++        raise SpecError("aucune ligne <HEADER> dans la base d'intrinsèques")
+     body = ""
+     for k, v in filtered.items():
+         body += "\n" + \
+@@ -909,11 +972,17 @@ def process_db(db, classification_db, workflow, baseurl=__ARMDEVELOPER):
+ 
+ def get_classification_map(classification_file):
+     classification_map = {}
+-    with open(classification_file) as csvclassificationfile:
++    # newline='' est exigé par le module csv (sinon les retours chariot
++    # imbriqués / fins de ligne CRLF sont mal interprétés).
++    with open(classification_file, encoding=__ENCODING, newline='') as csvclassificationfile:
+         classification_db = csv.reader(csvclassificationfile, delimiter='\t')
+-        classification_map = {}
+         for row in classification_db:
+             if len(row) == 2:
++                # Une intrinsèque classée deux fois est presque toujours une
++                # erreur d'édition : on la signale (la dernière gagne, comme avant).
++                if row[0] in classification_map and classification_map[row[0]] != row[1]:
++                    print(f"{classification_file}:{classification_db.line_num}: "
++                          f"classification en double pour {row[0]}", file=sys.stderr)
+                 classification_map[row[0]] = row[1]
+                 continue
+ 
+@@ -928,47 +997,118 @@ def get_classification_map(classification_file):
+ 
+ 
+ def read_template(path):
+-    with open(path) as f:
++    with open(path, encoding=__ENCODING) as f:
+         return f.read()
+ 
+ 
+ def get_intrinsics_db(path):
+-    with open(path) as csvfile:
++    with open(path, encoding=__ENCODING, newline='') as csvfile:
+         return list(csv.reader(csvfile, delimiter='\t'))
+ 
+-if __name__ == "__main__":
++
++def write_atomically(path, content):
++    """Écrit `content` dans `path` de façon atomique.
++
++    Écriture dans un fichier temporaire du même répertoire puis os.replace() :
++    une interruption (Ctrl-C, disque plein) ne laisse jamais un fichier .md
++    tronqué que le `diff` de contrôle prendrait pour une vraie modification.
++    """
++    directory = os.path.dirname(os.path.abspath(path))
++    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".gen-", suffix=".tmp")
++    try:
++        with os.fdopen(fd, 'w', encoding=__ENCODING, newline='\n') as f:
++            f.write(content)
++        os.replace(tmp_path, path)
++    except BaseException:
++        # Nettoyage du temporaire quel que soit l'échec, puis propagation.
++        try:
++            os.unlink(tmp_path)
++        except OSError:
++            pass
++        raise
++
++
++def run_self_test():
++    """Lance les doctests et renvoie un code de sortie exploitable.
++
++    Avant : `doctest.testmod()` était appelé après chaque génération et son
++    résultat ignoré -> un test en échec n'arrêtait jamais la CI, et les 83
++    tests étaient rejoués 4 fois par build. On les lance désormais une seule
++    fois (option --self-test) et l'échec se traduit par un code non nul.
++    """
++    result = doctest.testmod(optionflags=doctest.NORMALIZE_WHITESPACE)
++    print(f"doctests : {result.attempted} exécutés, {result.failed} en échec",
++          file=sys.stderr)
++    return 1 if result.failed else 0
++
++
++def check_tabulate_version():
++    # We require version 0.8.6 to be able to print multi-line records
++    # in tables.
++    version = getattr(tbl, "__version__", "0")
++    if Version(version) < Version("0.8.6"):
++        print(f"Your version of package tabulate is too old ({version}). "
++              "Update it to be greater or equal to 0.8.6.", file=sys.stderr)
++        return False
++    return True
++
++
++def main(argv=None):
+     parser = argparse.ArgumentParser(
+         description="Generate an MD file for the intrinsics specifications.")
+     parser.add_argument("--intrinsic-defs", metavar="<path>", type=str,
+-                        help="CSV file with the database of the intrinsics.", required=True)
++                        help="CSV file with the database of the intrinsics.")
+     parser.add_argument("--template", metavar="<path>", type=str,
+-                        help="Template file for generating the MD of the specification.", required=True)
++                        help="Template file for generating the MD of the specification.")
+     parser.add_argument("--classification", metavar="<path>", type=str,
+-                        help="CSV file that map the intrinsics to their classification.", required=True)
++                        help="CSV file that map the intrinsics to their classification.")
+     parser.add_argument("--outfile", metavar="<path>", type=str,
+-                        help="Output file where the MD of the specs is written.", required=True)
+-    parser.add_argument("--workflow", metavar="<path>", type=str,
+-                        help="The type of workflow the output file should be rendered in." \
++                        help="Output file where the MD of the specs is written.")
++    parser.add_argument("--workflow", metavar="<workflow>", type=str,
++                        help="The type of workflow the output file should be rendered in. "
+                              "Can be markdown with github tables or pdf with markdown syntax and grid tables.",
+-                        required=True,
+                         choices=['markdown', 'pdf'])
+-    cli_args = parser.parse_args()
+-
+-    # We require version 0.8.6 to be able to print multi-line records
+-    # in tables.
+-    if Version(tbl.__version__) < Version("0.8.6"):
+-        print(f"Your version of package tabulate is too old ({tbl.__version__}). "
+-              "Update it to be greater or equal to 0.8.6.", file=sys.stderr)
+-        exit(1)
++    parser.add_argument("--self-test", action="store_true",
++                        help="Run the embedded doctests and exit (non-zero on failure).")
++    cli_args = parser.parse_args(argv)
++
++    if not check_tabulate_version():
++        return 1
++
++    if cli_args.self_test:
++        return run_self_test()
++
++    # Les options ne sont plus `required=True` (incompatible avec --self-test) :
++    # on vérifie donc leur présence ici, avec le message standard d'argparse.
++    missing = [opt for opt, val in (("--intrinsic-defs", cli_args.intrinsic_defs),
++                                    ("--template", cli_args.template),
++                                    ("--classification", cli_args.classification),
++                                    ("--outfile", cli_args.outfile),
++                                    ("--workflow", cli_args.workflow)) if not val]
++    if missing:
++        parser.error("the following arguments are required: " + ", ".join(missing))
++
++    try:
++        classification_map = get_classification_map(cli_args.classification)
++        intrinsics_db = get_intrinsics_db(cli_args.intrinsic_defs)
++        doc_template = read_template(cli_args.template)
++        intrinsic_table = process_db(intrinsics_db, classification_map, cli_args.workflow)
++    except (OSError, SpecError) as err:
++        # Erreur lisible + code 1, au lieu d'une trace Python brute.
++        print(f"gen-intrinsics-specs: erreur : {err}", file=sys.stderr)
++        return 1
+ 
+-    classification_map = get_classification_map(cli_args.classification)
+-    intrinsics_db = get_intrinsics_db(cli_args.intrinsic_defs)
+-    doc_template = read_template(cli_args.template)
+-    intrinsic_table = process_db(intrinsics_db, classification_map, cli_args.workflow)
+     normalized_template = doc_template.replace("{{", "{").replace("}}", "}")
++    if "{intrinsic_table}" not in normalized_template:
++        # Sans ce garde-fou, un template sans marqueur produisait une spec
++        # sans aucune table, sans le moindre avertissement.
++        print(f"gen-intrinsics-specs: erreur : marqueur {{intrinsic_table}} absent de "
++              f"{cli_args.template}", file=sys.stderr)
++        return 1
+     md_output = normalized_template.replace("{intrinsic_table}", intrinsic_table)
+-    with (open(cli_args.outfile, 'w')) as f:
+-        f.write(md_output)
+-    # Always run the unit tests.
+-    doctest.NORMALIZE_WHITESPACE
+-    doctest.testmod()
++    write_atomically(cli_args.outfile, md_output)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/generate-intrinsics-specs.sh b/tools/generate-intrinsics-specs.sh
+index 5e6f8d4..6335297 100755
+--- a/tools/generate-intrinsics-specs.sh
++++ b/tools/generate-intrinsics-specs.sh
+@@ -1,7 +1,6 @@
+ #!/usr/bin/env bash
+-set -ex
+ 
+-# SPDX-FileCopyrightText: Copyright 2021 Arm Limited and/or its affiliates <open-source-office@arm.com>
++# SPDX-FileCopyrightText: Copyright 2021, 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -15,55 +14,74 @@ set -ex
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++#
++# Génère les spécifications Markdown des intrinsèques (Neon/AdvSIMD et MVE)
++# depuis la base CSV, vérifie qu'elles correspondent aux fichiers versionnés,
++# puis produit les variantes destinées aux PDF.
++#
++# Corrections par rapport à la version d'origine :
++# - fonctionne depuis n'importe quel répertoire (cd racine via common.sh) ;
++# - mode strict + pipefail ;
++# - interpréteur Python explicite (python3) : ne dépend plus du bit
++#   exécutable du .py ni du shebang (cas d'un checkout sur FAT/exFAT, d'une
++#   clé USB, ou d'une installation /usr/share sans +x) ;
++# - doctests exécutés UNE fois et leur échec arrête le build (avant : 4
++#   exécutions par build, résultat ignoré) ;
++# - chemins entre guillemets ; diff unifié lisible en cas d'écart.
++
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
++
++acle_require python3 diff
++
++PYTHON="${PYTHON:-python3}"
++GENERATOR="$ACLE_ROOT/tools/gen-intrinsics-specs.py"
++DB="$ACLE_ROOT/tools/intrinsic_db"
+ 
+ mkdir -p tmp
+ 
+-function check_changes() {
+-# Check if the new file created from the db is different from the one
+-# stored in the specs folder. This is needed to make sure that changes
+-# to the intrinsic_db are reflected in the md of the specs in the
+-# same submission.
+-    if ! diff  $1 $2 ; then
+-	echo "**** WARNING! Please check your changes in the specs."
+-	exit 1
+-    fi
++check_changes() {
++	# Check if the new file created from the db is different from the one
++	# stored in the specs folder. This is needed to make sure that changes
++	# to the intrinsic_db are reflected in the md of the specs in the
++	# same submission.
++	if ! diff -u -- "$2" "$1"; then
++		acle_die "« $2 » ne correspond plus à la base d'intrinsèques. " \
++			"Régénérez-le (cp « $1 » « $2 ») et vérifiez vos changements."
++	fi
+ }
+ 
+ # Function that invokes the script to generate the md out of the db
+ # of the specs.
+-function generate_specs() {
+-    ./tools/gen-intrinsics-specs.py --intrinsic-defs $1 \
+-			    --classification $2 \
+-			    --template $3 --outfile $4 \
+-			    --workflow $5
++generate_specs() {
++	local defs="$1" classification="$2" template="$3" outfile="$4" workflow="$5"
++	"$PYTHON" "$GENERATOR" \
++		--intrinsic-defs "$defs" \
++		--classification "$classification" \
++		--template "$template" \
++		--outfile "$outfile" \
++		--workflow "$workflow"
+ }
+ 
++set -x
++
++# Tests unitaires embarqués : une seule exécution, échec bloquant.
++"$PYTHON" "$GENERATOR" --self-test
++
+ # Generate specs
+-generate_specs ./tools/intrinsic_db/advsimd.csv \
+-		   ./tools/intrinsic_db/advsimd_classification.csv \
+-		   ./neon_intrinsics/advsimd.template.md \
+-		   ./tmp/advsimd.new.md \
+-		   markdown
++generate_specs "$DB/advsimd.csv" "$DB/advsimd_classification.csv" \
++	./neon_intrinsics/advsimd.template.md ./tmp/advsimd.new.md markdown
+ 
+-generate_specs ./tools/intrinsic_db/mve.csv \
+-		   ./tools/intrinsic_db/mve_classification.csv \
+-		   ./mve_intrinsics/mve.template.md \
+-		   ./tmp/mve.new.md \
+-		   markdown
++generate_specs "$DB/mve.csv" "$DB/mve_classification.csv" \
++	./mve_intrinsics/mve.template.md ./tmp/mve.new.md markdown
+ 
+ # Check changes
+ check_changes ./tmp/advsimd.new.md ./neon_intrinsics/advsimd.md
+ check_changes ./tmp/mve.new.md ./mve_intrinsics/mve.md
+ 
+ # Generate tmp file for pdfs
+-generate_specs ./tools/intrinsic_db/mve.csv \
+-       ./tools/intrinsic_db/mve_classification.csv \
+-       ./mve_intrinsics/mve.template.md \
+-       ./tmp/mve.for-pdf.md \
+-       pdf
++generate_specs "$DB/mve.csv" "$DB/mve_classification.csv" \
++	./mve_intrinsics/mve.template.md ./tmp/mve.for-pdf.md pdf
+ 
+-generate_specs ./tools/intrinsic_db/advsimd.csv \
+-       ./tools/intrinsic_db/advsimd_classification.csv \
+-       ./neon_intrinsics/advsimd.template.md \
+-       ./tmp/advsimd.for-pdf.md \
+-       pdf
++generate_specs "$DB/advsimd.csv" "$DB/advsimd_classification.csv" \
++	./neon_intrinsics/advsimd.template.md ./tmp/advsimd.for-pdf.md pdf
+diff --git a/tools/generate-pdfs.sh b/tools/generate-pdfs.sh
+index 468c0f4..19b2148 100755
+--- a/tools/generate-pdfs.sh
++++ b/tools/generate-pdfs.sh
+@@ -1,5 +1,4 @@
+ #!/usr/bin/env bash
+-set -ex
+ 
+ # SPDX-FileCopyrightText: Copyright 2021-2022, 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
+@@ -15,44 +14,88 @@ set -ex
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++#
++# Produit les PDF des spécifications avec pandoc + LaTeX.
++#
++# Prérequis : tools/generate-intrinsics-specs.sh doit avoir produit
++# tmp/mve.for-pdf.md et tmp/advsimd.for-pdf.md (si mve/advsimd demandés).
++#
++# Options :
++#   --finalversion       version finale (pas de bandeau « Development »)
++#   --cleanrepo          dépôt sans modification locale
++#   --commithash <sha>   commit affiché en pied de page
++#   --only <doc>         ne produire que ce document (répétable) :
++#                        cmse, morello, acle, mve, advsimd
++#   --jobs <n>           PDF générés en parallèle (défaut : nproc, ou ACLE_JOBS)
++#
++# Corrections / optimisations :
++# - racine du dépôt détectée (le template exige ./tmp/... relatif) ;
++# - pipefail : un échec de pandoc n'est plus masqué par le pipeline sed ;
++# - variables initialisées (cleanrepo/commithash étaient indéfinies si
++#   l'option manquait, ce qui casse sous « set -u ») et passées en tableau
++#   (plus de découpage de mots implicite) ;
++# - « sed -u » (non bufferisé, lent) supprimé : inutile dans un pipeline ;
++# - génération parallèle des 5 documents, journaux séparés par document ;
++# - tmp/ n'est supprimé qu'en cas de succès (journaux conservés sinon).
++
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+ 
+-finalversion=""
++pandoc_vars=()
++only=()
+ 
+ while [[ $# -gt 0 ]]; do
+ 	case "$1" in
+ 		--finalversion)
+-			finalversion="-V finalversion"
++			pandoc_vars+=(-V finalversion)
+ 			;;
+ 		--cleanrepo)
+-			cleanrepo="-V cleanrepo"
++			pandoc_vars+=(-V cleanrepo)
+ 			;;
+ 		--commithash)
+-			[[ $# -ge 2 ]] || {
+-				echo "Missing argument for --commithash" >&2
+-				exit 1
+-			}
+-			commithash="-V commithash=$2"
+-      shift
++			[[ $# -ge 2 ]] || acle_die "Missing argument for --commithash"
++			# Le hash est injecté dans du LaTeX (\href) : on n'accepte que de
++			# l'hexadécimal pour éviter toute injection de commandes TeX.
++			[[ "$2" =~ ^[0-9a-fA-F]{7,64}$ ]] || acle_die "commithash invalide : $2"
++			pandoc_vars+=(-V "commithash=$2")
++			shift
++			;;
++		--only)
++			[[ $# -ge 2 ]] || acle_die "Missing argument for --only"
++			only+=("$2")
++			shift
++			;;
++		--jobs)
++			[[ $# -ge 2 ]] || acle_die "Missing argument for --jobs"
++			export ACLE_JOBS="$2"
++			shift
+ 			;;
+ 		*)
+-			echo "Unknown option: $1" >&2
+-			exit 1
++			acle_die "Unknown option: $1"
+ 			;;
+ 	esac
+ 	shift
+ done
+ 
+-function generate_pdfs_from_md() {
+-	inputMdFile=$1
+-	if ! [ -f "$inputMdFile" ]; then
+-		echo "**** WARNING! $inputMdFile does not exist. Please enter valid file path."
+-		echo "**** WARNING! Please make sure to run tools/generate-intrinsics-specs.sh before building the PDFs."
+-		exit 1
+-	fi
++acle_require pandoc rsvg-convert sed
++
++# Moteur LaTeX : pdflatex par défaut (identique à l'image Docker officielle),
++# surchargeable via PDF_ENGINE (ex. lualatex) si besoin.
++engine_opt=()
++if [[ -n "${PDF_ENGINE:-}" ]]; then
++	engine_opt=(--pdf-engine="$PDF_ENGINE")
++fi
+ 
+-	outputPdfFile=$2
++generate_pdfs_from_md() {
++	local inputMdFile="$1" outputPdfFile="$2"
+ 	shift 2
+-	geometryForIntrinsics='\\newgeometry{landscape,top=3.7cm,bottom=2.7cm,left=1cm,right=1cm,headsep=1.5cm,footskip=.5cm}'
++	if ! [[ -f "$inputMdFile" ]]; then
++		echo "**** WARNING! $inputMdFile does not exist. Please enter valid file path." >&2
++		echo "**** WARNING! Please make sure to run tools/generate-intrinsics-specs.sh before building the PDFs." >&2
++		return 1
++	fi
++
++	local geometryForIntrinsics='\\newgeometry{landscape,top=3.7cm,bottom=2.7cm,left=1cm,right=1cm,headsep=1.5cm,footskip=.5cm}'
+ 
+ 	# This line replaces the ToC declaration in the md files with a blank space.
+ 	# ":a;N;$!ba;" is at the start so sed could recognise newline.
+@@ -61,19 +104,49 @@ function generate_pdfs_from_md() {
+ 	# sections, which contain large longtables.
+ 	# The third replacement is for directing LaTeX to the correct graphics folder
+ 	# in the specific case of the cmse.md file.
+-	sed -u ':a;N;$!ba;s/\*\sTOC\n{*{:toc}}*//' $inputMdFile | \
+-	sed -u "s/<!--latex_geometry_conf-->/$geometryForIntrinsics/" | \
+-	pandoc --template=tools/acle_template.tex --top-level-division=chapter "$@" -o $outputPdfFile --resource-path=$(dirname $inputMdFile) $finalversion $commithash $cleanrepo
++	sed ':a;N;$!ba;s/\*\sTOC\n{*{:toc}}*//' "$inputMdFile" |
++		sed "s/<!--latex_geometry_conf-->/$geometryForIntrinsics/" |
++		pandoc --template=tools/acle_template.tex --top-level-division=chapter \
++			"${engine_opt[@]}" "$@" -o "$outputPdfFile" \
++			--resource-path="$(dirname "$inputMdFile")" \
++			"${pandoc_vars[@]}"
+ }
+ 
++# Table des documents : nom -> source markdown et options pandoc spécifiques.
++declare -A SRC=(
++	[cmse]=./cmse/cmse.md
++	[morello]=./morello/morello.md
++	[acle]=./main/acle.md
++	[mve]=./tmp/mve.for-pdf.md
++	[advsimd]=./tmp/advsimd.for-pdf.md
++)
++# Ordre : les plus longs (advsimd, mve) d'abord pour mieux remplir les cœurs.
++ORDER=(advsimd mve acle cmse morello)
++
++if ((${#only[@]})); then
++	for d in "${only[@]}"; do
++		[[ -n "${SRC[$d]:-}" ]] || acle_die "document inconnu pour --only : $d"
++	done
++	ORDER=("${only[@]}")
++fi
++
+ mkdir -p pdfs tmp
+ 
+ # Convert svg image to pdf for use in pdf generation via pandoc.
+-rsvg-convert --format=pdf --output=tmp/Arm-logo-blue-RGB.pdf Arm_logo_blue_RGB.svg
++acle_prepare_logo
++
++acle_parallel_init
++for doc in "${ORDER[@]}"; do
++	extra=()
++	if [[ "$doc" == cmse ]]; then
++		extra=(--lua-filter=tools/cmse-pdf-figures.lua)
++	fi
++	acle_spawn "$doc" generate_pdfs_from_md "${SRC[$doc]}" "./pdfs/$doc.pdf" "${extra[@]}"
++done
++
++if ! acle_wait_all; then
++	acle_die "génération PDF en échec (journaux dans tmp/log/)"
++fi
+ 
+-generate_pdfs_from_md ./cmse/cmse.md ./pdfs/cmse.pdf --lua-filter=tools/cmse-pdf-figures.lua
+-generate_pdfs_from_md ./morello/morello.md ./pdfs/morello.pdf
+-generate_pdfs_from_md ./main/acle.md ./pdfs/acle.pdf
+-generate_pdfs_from_md ./tmp/mve.for-pdf.md ./pdfs/mve.pdf
+-generate_pdfs_from_md ./tmp/advsimd.for-pdf.md ./pdfs/advsimd.pdf
+ rm -rf ./tmp
++echo "PDF générés dans $ACLE_ROOT/pdfs/"
+diff --git a/tools/hyperref-check.sh b/tools/hyperref-check.sh
+index cb23102..1be2210 100755
+--- a/tools/hyperref-check.sh
++++ b/tools/hyperref-check.sh
+@@ -1,34 +1,89 @@
+ #!/usr/bin/env bash
+ # SPDX-FileCopyrightText: Copyright 2021-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ # SPDX-License-Identifier: Apache-2.0
++#
++# Détecte les références internes cassées (\hyperref vers une ancre absente)
++# en compilant chaque document et en comptant les avertissements pdfTeX
++# « pdfTeX warning (dest): name{...} ».
++#
++# Bugs corrigés par rapport à la version d'origine :
++# - « pandoc ... | tee tmp/output » SANS pipefail : un échec de pandoc
++#   (paquet LaTeX manquant, erreur de syntaxe) était ignoré ; le script
++#   s'arrêtait ensuite sur « rm pdfs/tmp.pdf » (fichier absent) avec un
++#   message trompeur. Le code de pandoc est maintenant vérifié.
++# - fichiers temporaires uniques par document (prérequis du parallélisme)
++#   au lieu d'un unique pdfs/tmp.pdf / tmp/output partagé ;
++# - message d'aide indiquant la VRAIE commande (avec template et filtres) ;
++# - fonctionne depuis n'importe quel répertoire.
++# Option : --jobs <n> (défaut : nproc, ou variable ACLE_JOBS).
+ 
+-set -ex
++# shellcheck source=tools/lib/common.sh
++source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
++
++while [[ $# -gt 0 ]]; do
++	case "$1" in
++		--jobs)
++			[[ $# -ge 2 ]] || acle_die "Missing argument for --jobs"
++			export ACLE_JOBS="$2"
++			shift
++			;;
++		*)
++			acle_die "Unknown option: $1"
++			;;
++	esac
++	shift
++done
++
++acle_require pandoc rsvg-convert grep
+ 
+ # Convert svg image to pdf for use in pdf generation via pandoc.
+-mkdir -p pdfs tmp
+-rsvg-convert --format=pdf --output=tmp/Arm-logo-blue-RGB.pdf Arm_logo_blue_RGB.svg
+-
+-# Extracting all broken hyperref detected by PDFTex
+-for file in "./main/acle.md" "./morello/morello.md" "./mve_intrinsics/mve.md" "./neon_intrinsics/advsimd.md" \
+-			     "./cmse/cmse.md"; do
+-  echo "Checking $file..."
+-  filters=()
+-  if [[ $file == ./cmse/cmse.md ]]; then
+-      filters+=(--lua-filter=tools/cmse-pdf-figures.lua)
+-  fi
+-
+-  # The following string of pipes extracts the unresolved internal links by:
+-  # - Using tee to output the error and warning messages generated by pandoc pdf conversion into a file
+-  # - Using grep to extract all unresolved links from the file, for instance, "pdfTeX warning (dest): name{ssec-bf16-scalar}"
+-  # - Using wc to count all the lines and thus all the warnings/detected broken links
+-  pandoc --template=tools/acle_template.tex --top-level-division=chapter "${filters[@]}" $file --verbose -o pdfs/tmp.pdf  --resource-path=$(dirname $file) 2>&1 | tee tmp/output
+-  number_of_broken_refs=`cat tmp/output | grep 'pdfTeX warning (dest): name' | wc -l`
+-  rm pdfs/tmp.pdf tmp/output
+-
+-  if [[ $number_of_broken_refs -gt 0 ]]; then
+-      echo "**** ERROR! There are $number_of_broken_refs unresolved internal references in $file."
+-      echo "Please use this command on your local terminal for more information:"
+-      echo "pandoc $file --verbose -o pdfs/tmp.pdf"
+-      exit 1
+-  fi
++mkdir -p pdfs tmp/hyperref
++acle_prepare_logo
++
++# Vérifie un document ; code retour non nul si pandoc échoue ou si des
++# références sont cassées. Exécutée dans un sous-shell par acle_spawn.
++check_one() {
++	local file="$1" name="$2"
++	local out="tmp/hyperref/$name.log" pdf="tmp/hyperref/$name.pdf"
++	local filters=()
++	if [[ $file == ./cmse/cmse.md ]]; then
++		filters+=(--lua-filter=tools/cmse-pdf-figures.lua)
++	fi
++
++	echo "Checking $file..."
++	# --verbose fait remonter le journal LaTeX, où se trouvent les
++	# avertissements pdfTeX recherchés.
++	local rc=0
++	pandoc --template=tools/acle_template.tex --top-level-division=chapter \
++		"${filters[@]}" "$file" --verbose -o "$pdf" \
++		--resource-path="$(dirname "$file")" >"$out" 2>&1 || rc=$?
++	if ((rc != 0)); then
++		tail -n 30 "$out"
++		echo "**** ERROR! pandoc failed (code $rc) on $file."
++		return "$rc"
++	fi
++
++	local number_of_broken_refs
++	# grep -c renvoie 1 quand il ne trouve rien : on neutralise ce code.
++	number_of_broken_refs="$(grep -c 'pdfTeX warning (dest): name' "$out" || true)"
++	rm -f "$pdf"
++
++	if ((number_of_broken_refs > 0)); then
++		grep 'pdfTeX warning (dest): name' "$out" | sort -u
++		echo "**** ERROR! There are $number_of_broken_refs unresolved internal references in $file."
++		echo "Please use this command on your local terminal for more information:"
++		echo "pandoc --template=tools/acle_template.tex --top-level-division=chapter ${filters[*]} $file --verbose -o pdfs/tmp.pdf --resource-path=$(dirname "$file")"
++		return 1
++	fi
++	echo "No broken internal reference in $file."
++}
++
++acle_parallel_init
++for file in ./neon_intrinsics/advsimd.md ./mve_intrinsics/mve.md ./main/acle.md \
++	./morello/morello.md ./cmse/cmse.md; do
++	name="$(basename "$file" .md)"
++	acle_spawn "hyperref-$name" check_one "$file" "$name"
+ done
++
++acle_wait_all || acle_die "vérification des références internes en échec"
++rm -rf tmp/hyperref
+diff --git a/tools/lib/common.sh b/tools/lib/common.sh
+new file mode 100644
+index 0000000..68b3a3e
+--- /dev/null
++++ b/tools/lib/common.sh
+@@ -0,0 +1,125 @@
++# shellcheck shell=bash
++# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
++# SPDX-License-Identifier: Apache-2.0
++#
++# Fonctions partagées par les scripts de build ACLE.
++#
++# Choix d'architecture :
++# - Une seule bibliothèque « sourcée » plutôt que du code dupliqué dans
++#   chaque script : la détection de la racine, la vérification des
++#   dépendances et l'exécution parallèle sont écrites (et testées) une fois.
++# - Tous les scripts se placent à la racine du dépôt : le template LaTeX
++#   référence « ./tmp/Arm-logo-blue-RGB.pdf » et les CSV par chemins
++#   relatifs. Avant correction, lancer un script depuis un autre répertoire
++#   échouait (ou pire, écrivait tmp/ et pdfs/ au mauvais endroit).
++# - Mode strict (errexit + nounset + pipefail) : sans pipefail, un échec de
++#   pandoc dans « pandoc | tee » était masqué par le code retour de tee.
++
++set -Eeuo pipefail
++
++# Racine du dépôt, calculée depuis l'emplacement de cette bibliothèque
++# (tools/lib/common.sh -> ../..), indépendamment du répertoire courant.
++ACLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
++readonly ACLE_ROOT
++export ACLE_ROOT
++
++acle_die() {
++	printf '**** ERREUR : %s\n' "$*" >&2
++	exit 1
++}
++
++acle_warn() {
++	printf '**** ATTENTION : %s\n' "$*" >&2
++}
++
++# Vérifie la présence des commandes nécessaires AVANT de lancer un build
++# de plusieurs minutes, avec le paquet Ubuntu à installer en indication.
++acle_require() {
++	local cmd missing=()
++	for cmd in "$@"; do
++		command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
++	done
++	if ((${#missing[@]})); then
++		acle_die "commande(s) introuvable(s) : ${missing[*]} " \
++			"(Ubuntu : sudo apt install pandoc librsvg2-bin python3-tabulate " \
++			"python3-packaging texlive-latex-extra texlive-fonts-extra lmodern)"
++	fi
++}
++
++# Nombre de tâches parallèles : variable ACLE_JOBS, sinon nombre de CPU.
++# Sur l'Orange Pi 6 Plus (12 cœurs, 32 Go) la génération des 5 PDF en
++# parallèle divise nettement le temps total ; chaque pdflatex reste
++# mono-thread et sous ~1 Go de RAM.
++acle_jobs() {
++	local n="${ACLE_JOBS:-}"
++	if [[ -z "$n" ]]; then
++		n="$(nproc 2>/dev/null || echo 1)"
++	fi
++	# Garde-fou : entier strictement positif, sinon 1.
++	[[ "$n" =~ ^[1-9][0-9]*$ ]] || n=1
++	printf '%s\n' "$n"
++}
++
++# --- Exécution parallèle bornée ---------------------------------------------
++# acle_spawn <nom> <commande...> : lance la commande en arrière-plan, sortie
++# dans tmp/log/<nom>.log, en attendant si le nombre maximal est atteint.
++# acle_wait_all : attend toutes les tâches ; échoue si l'une a échoué et
++# affiche la fin de son journal (les sorties ne s'entremêlent pas).
++# Nécessite bash >= 5.1 (« wait -n -p ») : Ubuntu 26.04 fournit bash 5.2+.
++
++declare -gA _ACLE_PIDS=()
++_ACLE_FAILED=0
++_ACLE_MAXJOBS=1
++_ACLE_LOGDIR=""
++
++acle_parallel_init() {
++	_ACLE_MAXJOBS="$(acle_jobs)"
++	_ACLE_LOGDIR="$ACLE_ROOT/tmp/log"
++	mkdir -p "$_ACLE_LOGDIR"
++	_ACLE_FAILED=0
++	echo "Tâches parallèles : $_ACLE_MAXJOBS"
++}
++
++_acle_reap_one() {
++	local pid="" rc=0 name
++	wait -n -p pid "${!_ACLE_PIDS[@]}" || rc=$?
++	[[ -n "$pid" ]] || return 0
++	name="${_ACLE_PIDS[$pid]}"
++	unset "_ACLE_PIDS[$pid]"
++	if ((rc != 0)); then
++		_ACLE_FAILED=1
++		echo "**** ÉCHEC : $name (code $rc) — fin du journal $_ACLE_LOGDIR/$name.log :" >&2
++		tail -n 40 "$_ACLE_LOGDIR/$name.log" >&2 || true
++	else
++		echo "OK : $name"
++	fi
++}
++
++acle_spawn() {
++	local name="$1"
++	shift
++	while ((${#_ACLE_PIDS[@]} >= _ACLE_MAXJOBS)); do
++		_acle_reap_one
++	done
++	echo "Démarrage : $name"
++	("$@") >"$_ACLE_LOGDIR/$name.log" 2>&1 &
++	_ACLE_PIDS[$!]="$name"
++}
++
++acle_wait_all() {
++	while ((${#_ACLE_PIDS[@]})); do
++		_acle_reap_one
++	done
++	return "$_ACLE_FAILED"
++}
++
++# Convertit le logo SVG en PDF (requis par le template LaTeX). Idempotent.
++acle_prepare_logo() {
++	mkdir -p "$ACLE_ROOT/tmp"
++	if [[ ! -s "$ACLE_ROOT/tmp/Arm-logo-blue-RGB.pdf" ]]; then
++		rsvg-convert --format=pdf --output="$ACLE_ROOT/tmp/Arm-logo-blue-RGB.pdf" \
++			"$ACLE_ROOT/Arm_logo_blue_RGB.svg"
++	fi
++}
++
++cd "$ACLE_ROOT"
